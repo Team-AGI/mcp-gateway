@@ -11,6 +11,7 @@ from contextlib import ExitStack, asynccontextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -121,7 +122,8 @@ class FreshRequesterChecks(unittest.IsolatedAsyncioTestCase):
                  "valid_from": (self.now - timedelta(minutes=1)).isoformat(),
                  "valid_until": (self.now + timedelta(minutes=10)).isoformat()}
         validator = lambda _: NS(is_valid=lambda value: isinstance(value, dict))
-        self.pac = production("pac.py", {"build", "ns", "leaves"}, {"db": self.db, "datetime": datetime,
+        self.pac = production("pac.py", {"build", "ns", "leaves", "unconfirmed_write", "arguments_digest"}, {
+            "db": self.db, "datetime": datetime, "hmac": hmac, "json": json, "_ARGUMENTS_KEY": b"unit",
             "time": time, "registry": registry, "ISSUER": "issuer", "AUDIENCE": "audience", "VERSION": "pac15-v1",
             "BROKER": "broker", "scope": lambda *args: scope, "capabilities": lambda: {"execution_profile": {}},
             "delegation": lambda _: {"asserted": False}, "Draft202012Validator": validator, "canonical_hash": digest,
