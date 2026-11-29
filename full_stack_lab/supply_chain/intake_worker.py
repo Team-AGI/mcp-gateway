@@ -293,8 +293,8 @@ def malware_check(root: Path) -> dict:
                 raise ValueError(f"exit {done.returncode}: " + (tail[-1] if tail else "출력 없음"))
             # GuardDog는 JSON 앞에 로그 줄을 찍기도 한다.
             evidence["findings"] += malware_findings(json.loads(out[out.index("{"):]), root)
-        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
-            errors.append(f"{ecosystem}: {str(exc)[:200]}")
+        except Exception as exc:  # 어떤 실패도 판별 불가로: 다른 검사 결과와 신청 진행을 막지 않는다
+            errors.append(f"{ecosystem}: {type(exc).__name__}: {str(exc)[:200]}")
     if errors:
         evidence.update({"status": "FAILED", "error": " | ".join(errors)[:400]})
     return evidence
