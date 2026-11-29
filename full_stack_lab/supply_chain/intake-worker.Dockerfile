@@ -20,7 +20,10 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir "psycopg[binary]==3.3.5" "semgrep==1.172.0" "uv==0.9.5"
 
-# 빌드 시점에 네 도구가 전부 실행되는지 확인한다. 의존성 하나가 다른 도구를 죽이면
+# 악성 코드 탐지(GuardDog)는 의존성이 Semgrep과 겹치지 않게 따로 가상 환경에 둔다.
+RUN python -m venv /opt/guarddog && /opt/guarddog/bin/pip install --no-cache-dir "guarddog==3.2.0"
+
+# 빌드 시점에 다섯 도구가 전부 실행되는지 확인한다. 의존성 하나가 다른 도구를 죽이면
 # 이미지 빌드가 실패해야지, 도입 검증이 통째로 실패하는 것으로 드러나면 안 된다.
 RUN set -eu; \
     semgrep --version >/dev/null; \
@@ -28,12 +31,15 @@ RUN set -eu; \
     trivy --version >/dev/null; \
     gitleaks version >/dev/null; \
     uv --version >/dev/null; \
+    /opt/guarddog/bin/guarddog --help >/dev/null; \
     python -c "import psycopg, packaging.requirements"; \
     echo "scanner toolchain OK"
 
 RUN useradd --uid 10002 --create-home worker \
-    && mkdir -p /work /reports /trivy-cache \
-    && chown -R worker:worker /work /reports /trivy-cache
+    && mkdir -p /work /reports /trivy-cache /home/worker/.cache/guarddog \
+    && chown -R worker:worker /work /reports /trivy-cache /home/worker/.cache
+# GuardDog는 인기 패키지 목록을 자기 패키지 폴더에 쓰려 하므로 worker가 쓸 수 있는 곳으로 돌린다.
+ENV GUARDDOG_TOP_PACKAGES_CACHE_LOCATION=/home/worker/.cache/guarddog
 
 COPY --chown=worker:worker intake_worker.py /app/intake_worker.py
 COPY --chown=worker:worker dependency_locks.py /app/dependency_locks.py
