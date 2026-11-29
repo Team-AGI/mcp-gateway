@@ -64,6 +64,14 @@ class Commands(unittest.TestCase):
             access.mint_command(["nothing"], "pipe", list, list)
         self.assertEqual(done.exception.code, 2)
 
+    def test_help_word_shows_help(self):
+        for argv, expected in ((["help"], "mint request"), (["help", "request"], "--purpose")):
+            out = io.StringIO()
+            with self.assertRaises(SystemExit) as done, contextlib.redirect_stdout(out):
+                access.mint_command(argv, "pipe", list, list)
+            self.assertEqual(done.exception.code, 0, argv)
+            self.assertIn(expected, out.getvalue(), argv)
+
     def test_logs_are_numbered_and_a_number_shows_the_gateway_decision(self):
         code, out, *_ = run("logs")
         self.assertEqual(code, 0)

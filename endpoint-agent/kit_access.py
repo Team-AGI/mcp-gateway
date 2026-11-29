@@ -428,6 +428,9 @@ def mint_command(argv, address, status_lines, check):
     """Returns the exit code. status_lines() -> [str]; check() -> [(label, value)]."""
     import argparse
     korean_argparse()
+    if argv[:1] == ["help"]:
+        # People type `mint help` and `mint help request` as often as -h.
+        argv = [*argv[1:2], "--help"]
     parser = argparse.ArgumentParser(prog="mint", add_help=False, epilog=HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-h", "--help", action="help", help="도움말")
     commands = parser.add_subparsers(dest="command", required=True, metavar="명령", help=argparse.SUPPRESS)
