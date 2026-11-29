@@ -250,13 +250,15 @@ def malware_findings(document: dict, root: Path) -> list[dict]:
         raise TypeError("GuardDog 결과의 results가 없습니다.")
     findings = []
     for rule, hit in sorted(results.items()):
-        # capability-*는 패키지가 가진 기능(외부 통신·파일 삭제 등)이라 정상 MCP 서버에도 걸린다. 의심 신호는 그 밖의 규칙이다.
-        if not hit or str(rule).startswith("capability-"):
+        if not hit:
             continue
         places = [relative(str(item.get("location", "")), root)[:200] for item in hit
                   if isinstance(item, dict) and item.get("location")] if isinstance(hit, list) else []
+        # capability-*는 패키지가 가진 기능(프로세스 실행·외부 통신 등)이라 정상 MCP 서버에도 걸린다. 의심 건수에는
+        # 세지 않지만 남긴다: GuardDog 3.2는 setup.py의 base64 명령 실행도 capability-process-spawn으로만 낸다.
         findings.append({"rule": str(rule)[:80], "locations": places[:5],
-                         "test_only": bool(places) and all(TEST_PATH.search(p) for p in places)})
+                         "test_only": bool(places) and all(TEST_PATH.search(p) for p in places),
+                         "capability": str(rule).startswith("capability-")})
     return findings[:200]
 
 
@@ -419,7 +421,7 @@ def validate(connection, request: dict) -> None:
             f"Critical {critical} / High {high} / Medium {medium} · commit {commit[:12]}")
     if critical and not failures:
         note += " · 치명적 발견이 있어 보류했습니다. 위험 수용 또는 거부가 필요합니다."
-    suspected = sum(1 for f in evidence["malware"]["findings"] if not f["test_only"])
+    suspected = sum(1 for f in evidence["malware"]["findings"] if not f["test_only"] and not f.get("capability"))
     if suspected and not failures:
         note += f" · 악성 코드 의심 규칙 {suspected}건"
     if failures:

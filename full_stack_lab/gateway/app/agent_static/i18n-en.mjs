@@ -1437,6 +1437,7 @@ export const EN = {
   "판별 불가": "Undetermined",
   "의심 {}건": "{1} suspected",
   "시험 파일에서만": "Test files only",
+  "기능 표지": "Capability",
   "위치": "Location",
   "비고": "Note",
   "비밀 정보 검사": "Secret scan",

@@ -2657,10 +2657,10 @@ function malwareView(m) {
   if (m.status === "FAILED") return html`<p>${chip("alert", "판별 불가")} <span class="mono small">${m.error || "—"}</span></p>`;
   if (m.status === "NOT_APPLICABLE") return html`<p>${chip("outline", "해당 없음")}</p>`;
   const found = m.findings || [];
-  const suspect = found.filter((f) => !f.test_only).length;
+  const suspect = found.filter((f) => !f.test_only && !f.capability).length;
   return html`<p>${chip(suspect ? "alert" : "allow", suspect ? `의심 ${suspect}건` : "발견 없음")}</p>
     ${found.length ? html`<table class="data"><thead><tr><th>규칙</th><th>위치</th><th>비고</th></tr></thead>
-      <tbody>${found.map((f) => html`<tr><td>${f.rule}</td><td class="mono small">${(f.locations || []).join(", ") || "—"}</td><td>${f.test_only ? "시험 파일에서만" : "—"}</td></tr>`)}</tbody></table>` : ""}`;
+      <tbody>${found.map((f) => html`<tr><td>${f.rule}</td><td class="mono small">${(f.locations || []).join(", ") || "—"}</td><td>${f.test_only ? "시험 파일에서만" : f.capability ? "기능 표지" : "—"}</td></tr>`)}</tbody></table>` : ""}`;
 }
 
 function intakeTabsOf(id, report, registered) {
