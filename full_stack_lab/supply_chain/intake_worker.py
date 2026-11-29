@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -221,6 +222,86 @@ def repository_license(report: Path, prefix: str = "") -> dict | None:
     return {"spdx": " AND ".join(sorted(found)), "files": sorted(set(found.values())), "source": "trivy"} if found else None
 
 
+GUARDDOG = "/opt/guarddog/bin/guarddog"
+GUARDDOG_VERSION = "3.2.0"
+GUARDDOG_TIMEOUT = 120
+GUARDDOG_CACHE = Path(os.getenv("GUARDDOG_TOP_PACKAGES_CACHE_LOCATION", "/home/worker/.cache/guarddog"))
+# 시험·고정 자료에서만 걸린 규칙은 실행 경로의 발견이 아니므로 참고로만 보이게 가른다.
+TEST_PATH = re.compile(r"(^|/)(__tests__|tests?|spec|fixtures?)/|\.(test|spec)\.[cm]?[jt]sx?(:|$)"
+                       r"|(^|/)test_[^/]*\.py(:|$)|_test\.py(:|$)")
+
+
+def malware_ecosystems(root: Path) -> list[str]:
+    found = []
+    if (root / "package.json").is_file():
+        found.append("npm")
+    if any((root / name).is_file() for name in ("pyproject.toml", "setup.py", "setup.cfg")):
+        found.append("pypi")
+    return found
+
+
+def malware_findings(document: dict, root: Path) -> list[dict]:
+    """GuardDog 결과에서 규칙 이름과 파일 위치만 남긴다(코드 조각은 증적에 복사하지 않는다).
+
+    소스 규칙은 {location, code, message} 목록이고, 메타데이터 규칙은 설명 문자열이라 위치가 없다.
+    """
+    results = document.get("results") if isinstance(document, dict) else None
+    if not isinstance(results, dict):
+        raise TypeError("GuardDog 결과의 results가 없습니다.")
+    findings = []
+    for rule, hit in sorted(results.items()):
+        if not hit:
+            continue
+        places = [relative(str(item.get("location", "")), root)[:200] for item in hit
+                  if isinstance(item, dict) and item.get("location")] if isinstance(hit, list) else []
+        # capability-*는 패키지가 가진 기능(프로세스 실행·외부 통신 등)이라 정상 MCP 서버에도 걸린다. 의심 건수에는
+        # 세지 않지만 남긴다: GuardDog 3.2는 setup.py의 base64 명령 실행도 capability-process-spawn으로만 낸다.
+        findings.append({"rule": str(rule)[:80], "locations": places[:5],
+                         "test_only": bool(places) and all(TEST_PATH.search(p) for p in places),
+                         "capability": str(rule).startswith("capability-")})
+    return findings[:200]
+
+
+def prepare_guarddog() -> None:
+    """GuardDog가 인기 패키지 목록을 자기 패키지 폴더에 쓰지 못하는(비루트) 환경이라 기본 목록을 캐시로 옮긴다."""
+    bundled = next(Path(GUARDDOG).parents[1].glob("lib/python3*/site-packages/guarddog/analyzer/metadata/resources"), None)
+    if bundled is None:
+        return
+    GUARDDOG_CACHE.mkdir(parents=True, exist_ok=True)
+    for item in bundled.glob("*.json"):
+        if not (GUARDDOG_CACHE / item.name).exists():
+            shutil.copyfile(item, GUARDDOG_CACHE / item.name)
+
+
+def malware_check(root: Path) -> dict:
+    """GuardDog 악성 코드 탐지. 어떤 실패도 도입 검증 전체를 실패시키지 않고 FAILED로만 남긴다.
+
+    승인을 막는 검사(SCANNERS)에 넣지 않는다: 이 검사기가 없거나 느려도 신청은 관리자 판단으로 이어져야 한다.
+    """
+    ecosystems = malware_ecosystems(root)
+    evidence = {"status": "NOT_APPLICABLE", "scanner": "GuardDog", "version": GUARDDOG_VERSION,
+                "ecosystems": ecosystems, "findings": []}
+    errors = []
+    for ecosystem in ecosystems:
+        evidence["status"] = "DONE"
+        try:
+            prepare_guarddog()
+            done = run([GUARDDOG, ecosystem, "scan", str(root), "--output-format", "json"],
+                       timeout=GUARDDOG_TIMEOUT,
+                       extra_env={"GUARDDOG_TOP_PACKAGES_CACHE_LOCATION": str(GUARDDOG_CACHE)})
+            out = done.stdout or ""
+            if "{" not in out:
+                tail = (done.stderr or out).strip().splitlines()
+                raise ValueError(f"exit {done.returncode}: " + (tail[-1] if tail else "출력 없음"))
+            # GuardDog는 JSON 앞에 로그 줄을 찍기도 한다.
+            evidence["findings"] += malware_findings(json.loads(out[out.index("{"):]), root)
+        except Exception as exc:  # 어떤 실패도 판별 불가로: 다른 검사 결과와 신청 진행을 막지 않는다
+            errors.append(f"{ecosystem}: {type(exc).__name__}: {str(exc)[:200]}")
+    if errors:
+        evidence.update({"status": "FAILED", "error": " | ".join(errors)[:400]})
+    return evidence
+
+
 def validate(connection, request: dict) -> None:
     request_id = str(request["id"])
     url = request["repository_url"]
@@ -320,6 +401,12 @@ def validate(connection, request: dict) -> None:
             """UPDATE mcp_intake_requests SET evidence=%s, updated_at=now()
                WHERE id=%s AND status='VALIDATING'""", (Jsonb(evidence), request["id"]))
         connection.commit()
+    # 악성 코드 탐지는 승인을 막는 검사가 아니다. 실패해도 failures에 넣지 않고 결과만 따로 남긴다.
+    evidence["malware"] = malware_check(checkout)
+    connection.execute(
+        """UPDATE mcp_intake_requests SET evidence=%s, updated_at=now()
+           WHERE id=%s AND status='VALIDATING'""", (Jsonb(evidence), request["id"]))
+    connection.commit()
     critical, high, medium = counts["CRITICAL"], counts["HIGH"], counts["MEDIUM"]
     risk = "UNASSESSED" if failures else "CRITICAL" if critical else "HIGH" if high else "MEDIUM" if medium else "LOW"
     # A critical finding holds the request: an operator rejects it or accepts the risk for a limited time.
@@ -334,6 +421,9 @@ def validate(connection, request: dict) -> None:
             f"Critical {critical} / High {high} / Medium {medium} · commit {commit[:12]}")
     if critical and not failures:
         note += " · 치명적 발견이 있어 보류했습니다. 위험 수용 또는 거부가 필요합니다."
+    suspected = sum(1 for f in evidence["malware"]["findings"] if not f["test_only"] and not f.get("capability"))
+    if suspected and not failures:
+        note += f" · 악성 코드 의심 규칙 {suspected}건"
     if failures:
         note = "격리 검증 미완료 · " + " · ".join(failures)
     connection.execute(

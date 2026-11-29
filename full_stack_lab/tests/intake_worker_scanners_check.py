@@ -66,7 +66,7 @@ def scan(files: dict[str, str]) -> list:
     def run(command, timeout, cwd=None, extra_env=None):
         return real_run(command, timeout, cwd, {"TRIVY_SKIP_DB_UPDATE": "true", "TRIVY_SKIP_CHECK_UPDATE": "true", **(extra_env or {})})
 
-    def clone(url, checkout):
+    def clone(url, checkout, pinned=None):
         checkout.mkdir(parents=True)
         for name, text in files.items():
             (checkout / name).write_text(text)

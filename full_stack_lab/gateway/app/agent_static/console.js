@@ -2652,6 +2652,17 @@ function gateView(gate) {
     ${gate.blockers.length ? html`<div class="pill-list">${gate.blockers.map((b) => chip("block", b.message))}</div>` : ""}</div>`;
 }
 
+function malwareView(m) {
+  if (!m) return empty("검사 대기");
+  if (m.status === "FAILED") return html`<p>${chip("alert", "판별 불가")} <span class="mono small">${m.error || "—"}</span></p>`;
+  if (m.status === "NOT_APPLICABLE") return html`<p>${chip("outline", "해당 없음")}</p>`;
+  const found = m.findings || [];
+  const suspect = found.filter((f) => !f.test_only && !f.capability).length;
+  return html`<p>${chip(suspect ? "alert" : "allow", suspect ? `의심 ${suspect}건` : "발견 없음")}</p>
+    ${found.length ? html`<table class="data"><thead><tr><th>규칙</th><th>위치</th><th>비고</th></tr></thead>
+      <tbody>${found.map((f) => html`<tr><td>${f.rule}</td><td class="mono small">${(f.locations || []).join(", ") || "—"}</td><td>${f.test_only ? "시험 파일에서만" : f.capability ? "기능 표지" : "—"}</td></tr>`)}</tbody></table>` : ""}`;
+}
+
 function intakeTabsOf(id, report, registered) {
   const r = report.request, evidence = r.evidence || {}, investigation = report.exit_terms_discovery;
   const accepted = report.risk_acceptances || [];
@@ -2688,6 +2699,7 @@ function intakeTabsOf(id, report, registered) {
           ["높음", evidence.high ?? "—", "alert"], ["보통", evidence.medium ?? "—"]])}`)}
       ${panel("검사 단계", scanners.length ? html`<table class="data"><thead><tr><th>검사기</th><th>결과</th><th>오류</th></tr></thead>
         <tbody>${scanners.map(([name, s]) => html`<tr><td>${name}</td><td>${chip(s.status === "DONE" ? "allow" : "block", s.status === "DONE" ? "완료" : "실패")}</td><td>${s.error || "—"}</td></tr>`)}</tbody></table>` : empty("검사 대기"))}
+      ${panel("악성 코드 탐지", malwareView(evidence.malware))}
       ${panel("검사 기준", gateView(report.gate))}
       ${panel("원본 보고서", report.artifacts.length ? html`<div class="row-actions">${report.artifacts.map((a) => html`
         <button class="btn sm" data-act="intake-download" data-id="${id}" data-kind="${a.kind}" data-name="${a.filename}">${ARTIFACT_KIND[a.kind] || a.kind} JSON</button>`)}</div>` : empty("생성된 보고서 없음"))}
