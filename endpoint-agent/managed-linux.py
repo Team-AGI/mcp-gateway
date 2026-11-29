@@ -1492,6 +1492,9 @@ def main():
     remove = commands.add_parser("rollback")
     remove.add_argument("--user", required=True)
     remove.set_defaults(run=rollback)
+    if sys.argv[1:3] == ["status", "help"]:
+        # `mint help` is `mint -h`; `mint help request` is `mint request -h`. No state file is needed for help.
+        sys.argv[2:] = [*sys.argv[3:4], "--help"]
     if len(sys.argv) > 2 and sys.argv[1] == "status" and sys.argv[2] in access.SUBCOMMANDS:
         sys.exit(mint_subcommand(access, sys.argv[2:]))
     args, extra = parser.parse_known_args()
