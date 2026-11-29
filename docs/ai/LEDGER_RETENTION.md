@@ -69,4 +69,4 @@ DB 변경도 추가형(`CREATE TABLE IF NOT EXISTS`·`ADD COLUMN IF NOT EXISTS`)
 - DB와 폐기 볼륨·키를 함께 되돌린 호스트 관리자는 통제하지 못한다(D-123과 같은 한계).
 - 표의 일수는 문서별 하한이고 고객 법무가 최종 확인한다. 삭제 의무(최대 보존) 규칙은 구현하지 않았다.
 - `approval_events`·`siem_outbox`·`audit_annotations` 등 원장 주변 표의 보존은 다루지 않았다.
-- 계획서의 "원장에 개인정보 본문을 넣지 않는다" 원칙과 달리, D-131에 따르면 `request_payload`에는 직원이 보낸 원문이 남는다. 이 원칙을 고정하는 시험은 만들지 않았다.
+- 계획서의 "원장에 개인정보 본문을 넣지 않는다" 원칙과 달리, D-131에 따르면 `request_payload`에는 직원이 보낸 원문이 남았다. D-339부터 새 행에는 인자 키와 값 길이만 남는다(시험 `tests/audit_arguments_pg_check.py`). 그 전에 쓴 행은 append-only라 그대로다.

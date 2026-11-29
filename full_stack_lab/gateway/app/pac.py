@@ -6,7 +6,9 @@ scope pass; observing an argument never adds it to an approval.
 """
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import posixpath
 import re
 import time
@@ -39,6 +41,29 @@ def delegation(payload: dict) -> dict:
     reported = "client_info" if harness.get("name") else "user_agent" if harness.get("user_agent") else "none"
     return {"asserted": bool(sources), "sources": sources, "verified": False, "actor_verified": False,
             "agent_identity": {"source": reported, "verified": False}}
+
+
+# The ledger keeps no argument values, only this keyed digest, so "the same request again" is still
+# answerable without a copy of the text. Keyed: a bare hash of a short value (an address, a number) can be
+# guessed back by hashing candidates.
+_ARGUMENTS_KEY = os.getenv("FLOW_FINGERPRINT_PEPPER", "").encode()
+
+
+def arguments_digest(arguments: dict) -> str:
+    body = json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return hmac.new(_ARGUMENTS_KEY, b"audit-arguments:" + body, "sha256").hexdigest()
+
+
+async def unconfirmed_write(user_token: str, server: str, tool: str, arguments: dict):
+    """An earlier send of the same write whose effect was never confirmed either way."""
+    # Rows written before the ledger dropped argument values still match on the stored arguments.
+    return await db.fetch_one(
+        """SELECT 1 FROM decisions WHERE user_token=%s AND server_id=%s AND tool_name=%s
+           AND upstream_attempted AND NOT upstream_executed AND action IN ('w','x')
+           AND (request_payload->>'arguments_digest'=%s OR request_payload->'arguments'=%s)
+           AND NOT EXISTS (SELECT 1 FROM dispatch_intents i WHERE i.decision_id = decisions.id
+                            AND i.state IN ('confirmed_executed','confirmed_not_executed')) LIMIT 1""",
+        (user_token, server, tool, arguments_digest(arguments), Jsonb(arguments)))
 
 
 def ns(value) -> int:
@@ -357,13 +382,7 @@ async def build(payload: dict, principal: dict, cls, tool: dict | None, contract
                "data": {"asset_id": cls.primary.id, "grade": cls.data_class},
                "transfer": {"enabled": transfer, "destination_id": destination}, "high_risk": high_risk,
                "automated": True, "on_behalf_of": delegated["asserted"]}
-    unresolved = await db.fetch_one(
-        """SELECT 1 FROM decisions WHERE user_token=%s AND server_id=%s AND tool_name=%s
-           AND upstream_attempted AND NOT upstream_executed AND action IN ('w','x')
-           AND request_payload->'arguments'=%s
-           AND NOT EXISTS (SELECT 1 FROM dispatch_intents i WHERE i.decision_id = decisions.id
-                            AND i.state IN ('confirmed_executed','confirmed_not_executed')) LIMIT 1""",
-        (principal["token"], server, feature, Jsonb(arguments)))
+    unresolved = await unconfirmed_write(principal["token"], server, feature, arguments)
     facts = {"trusted": True, "now_ns": now, "approval": a, "approval_workflow_available": True,
              "residency": location_facts,
              "classification": {"verified": tool is not None, "high_risk": high_risk, "transfer_required": transfer,

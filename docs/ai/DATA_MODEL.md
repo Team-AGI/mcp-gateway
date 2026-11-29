@@ -32,7 +32,7 @@ D-200 추가: `local_jobs.run_seconds`는 요청의 원래 실행 제한(0초 �
 | `approval_id` | 승인 대기 요청 |
 | `enforcement`, `would_decision`, `would_policy_id` | 관찰 모드 기록 |
 | `client` | `{workstation, agent, harness, endpoint, task_id, token_jti, oauth_client}` — 클라이언트가 보고한 값, 그대로 기록. `harness`는 `{name, version, user_agent}`(MCP `initialize`의 clientInfo — `claude-code`, `codex-mcp-client`, `gemini-cli-mcp-client`, `opencode`, `inspector-cli`). `endpoint`는 호출이 들어온 서버 id 또는 `aggregate`(집계 엔드포인트). `workstation`은 `X-Workstation-Id` 헤더가 없으면 토큰의 `client_id`(=워크스테이션)로 대신한다. 판정에는 쓰지 않고 기록만 |
-| `request_payload`, `result_preview`, `error` | 인자(긴 문자열 축약)·결과 미리보기·오류 |
+| `request_payload`, `result_preview`, `error` | 서버·도구·인자 키와 값 길이(값은 남기지 않음, D-339)·인자 키 요약값(`arguments_digest`)·결과 미리보기·오류 |
 | `policy_input` | OPA에 보낸 입력 전체(재생용). 개인정보 값은 없고 유형만 |
 | `risk_score`, `privacy_types`, `sequence_flags` | 조사용 위험 점수(0~100), Presidio 엔터티 유형(입력 ∪ 출력), 연쇄 표지 |
 | `timings` | 구간별 처리 시간 ms(`identity`…`inspect_out`, `total`, D-95). 지문 밖 운영 정보이며 행을 쓸 때 함께 기록 |
