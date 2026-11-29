@@ -2005,20 +2005,29 @@ async def _inspected_result(payload: dict, ignore: privacy.Ignore | None = None)
 
 
 def _audit_payload(payload: dict) -> dict:
-    """Structure stays readable; long text becomes a digest.
+    """Which call it was, not what it carried: argument keys and value lengths, never the values.
 
-    Mail bodies, file contents and SQL results are evidence of *what kind* of call it
-    was, not something the audit table should hold a second copy of.
+    Mail bodies, file contents, tokens and addresses in arguments are what the employee sent the
+    server; the append-only ledger cannot forget a copy of them. The digest still ties a later identical
+    request to this row (pac's unconfirmed-write check).
     """
-    def shrink(value: Any, depth: int = 0) -> Any:
-        if isinstance(value, str) and len(value) > 300:
-            return {"sha256": canonical_hash(value), "chars": len(value), "head": value[:120]}
-        if isinstance(value, dict) and depth < 4:
-            return {k: shrink(v, depth + 1) for k, v in value.items()}
-        if isinstance(value, list) and depth < 4:
-            return [shrink(v, depth + 1) for v in value[:50]]
-        return value
-    return shrink(payload)
+    def shape(value: Any, depth: int = 0) -> Any:
+        if isinstance(value, str):
+            return f"[{len(value)}자]"
+        if isinstance(value, bool) or value is None:
+            return value
+        if isinstance(value, (int, float)):
+            return "[숫자]"
+        if isinstance(value, dict):
+            return {k: shape(v, depth + 1) for k, v in value.items()} if depth < 4 else "[객체]"
+        if isinstance(value, list):
+            return [shape(v, depth + 1) for v in value[:50]] if depth < 4 else f"[{len(value)}개]"
+        return "[값]"
+    recorded = {k: v for k, v in payload.items() if k != "arguments"}
+    if isinstance(payload.get("arguments"), dict):
+        recorded["arguments"] = shape(payload["arguments"])
+        recorded["arguments_digest"] = pac.arguments_digest(payload["arguments"])
+    return recorded
 
 
 # The chain is appended under a row lock, so decision writes serialise on one row.
