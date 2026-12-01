@@ -510,6 +510,20 @@ class SoloOneClick(OneClickLab):
 
     async def test_very_high_without_a_reason_is_refused_even_for_solo_root(self):
         shown = await self.open_review("very_high")
+        if self.forced:
+            # 28c6f00: in single-operator mode root's blank reason is filled with the recorded default, and the
+            # approval is stamped as such; a reason that is written but too short is still refused (next test).
+            await self.click("tok-root", shown)
+            recorded = self.ledger.intake()["evidence"]["risk_assessment"]
+            self.assertEqual((recorded["written_reason"], recorded["solo_operator"]), (True, True))
+            self.assertTrue(recorded["reasons"]["tok-root"].startswith("단독 운영 root 승인"))
+            self.assertEqual(len(self.registered), 1)
+            await self.start(self.env_mode)
+            shown = await self.open_review("very_high")
+            error = await self.refused("tok-root", shown, "짧은 사유")
+            self.assertIn("위험 수용 사유", error.detail)
+            self.assertEqual(self.registered, [])
+            return
         error = await self.refused("tok-root", shown)
         self.assertIn("위험 수용 사유", error.detail)
         self.assertIsNone(self.pending())
@@ -557,7 +571,8 @@ class SoloOneClick(OneClickLab):
                 shown = await self.open_review(tier)
                 await self.click(first, shown, reason)
                 if tier == "very_high":
-                    await self.refused(second, shown)  # 두 번째 관리자도 사유를 쓴다
+                    if not self.forced:  # 28c6f00: solo root's blank reason takes the recorded default instead
+                        await self.refused(second, shown)  # 두 번째 관리자도 사유를 쓴다
                     await self.refused(second, shown, "짧은 사유")
                     self.assertEqual(self.registered, [])
                 await self.click(second, shown, reason)
@@ -661,8 +676,12 @@ class RegisterServerRoute(OneClickLab):
                 await self.refuses(body, "서로 다른 관리자 두 명")
 
     async def test_root_carry_out_in_single_operator_mode_registers(self):
-        body = await self.approved("high")
-        self.set_evidence(approvers=["tok-root"], solo_mode=True, solo_operator=True)
+        # The carry-out is root's own approval alone (the one click that finishes it), so the recorded reviewer is
+        # that approver; a reviewer outside the recorded approvers does not make it a forced approval.
+        await self.click("tok-root", await self.open_review("high"))
+        (body,) = self.registered[-1:]
+        recorded = self.ledger.intake()["evidence"]["risk_assessment"]
+        self.assertEqual((recorded["approvers"], recorded["solo_operator"]), (["tok-root"], True))
         await self.register(body)
         self.assertEqual(len(self.saved), 1)
 

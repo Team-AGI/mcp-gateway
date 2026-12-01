@@ -282,6 +282,9 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
             "_dispatch_allowed": AsyncMock(return_value=True), "asyncio": asyncio,
             "_sweep_lock": asyncio.Lock(), "_connected": {}, "refresh_connected": AsyncMock(),
             "_internal_endpoint": AsyncMock(return_value=False),
+            # session() refuses plain http unless registered (destination.transport_secure, checked elsewhere); the pool fixtures use bare names.
+            "transport_secure": lambda endpoint, registered=False: True,
+            "registry": NS(runtime_endpoints=lambda: set()), "PlaintextBlocked": type("PlaintextBlocked", (Exception,), {}),
         })
 
     async def test_T7_every_page_bypasses_positive_ttl_cache(self):
@@ -519,15 +522,17 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
             "execute_call": execute, "_render": lambda outcome, protocol=None: outcome,
             # A remote server: no local-run parameter check is involved.
             "registry": NS(server=lambda server_id: {}), "local_jobs": NS(validate_params=lambda params: None),
+            # POL-E-22 / approval hold: no execution id in the request meta, and no waiting for an administrator.
+            "call_replay": NS(explicit_key=lambda meta: None), "APPROVAL_HOLD_SECONDS": 0,
         })
         facade = ns["build_mcp"]()
         for failed in (False, True):
             with self.subTest(failed=failed):
                 if failed:
                     with self.assertRaisesRegex(ValueError, "도구 호출을 완료하지 못했습니다"):
-                        await facade.on_call_tool(None, NS(name="tool", arguments={}))
+                        await facade.on_call_tool(None, NS(name="tool", arguments={}, meta=None))
                 else:
-                    self.assertEqual(await facade.on_call_tool(None, NS(name="tool", arguments={})), {"decision": "Allow"})
+                    self.assertEqual(await facade.on_call_tool(None, NS(name="tool", arguments={}, meta=None)), {"decision": "Allow"})
                 self.assertIsNone(sessions.downstream.get())
 
     def test_T10_only_exact_sdk_session_404_is_retryable(self):
@@ -594,6 +599,8 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
             "pac": NS(build=AsyncMock(return_value={})), "classify": NS(classify=lambda *args: None),
             "_contract": AsyncMock(return_value={}), "GATEWAY_ENVIRONMENT": "unit", "_policy": self.policy,
             "dispatch": NS(record=self.record), "asyncio": asyncio, "high_impact": _high_impact(),
+            # POL-O-09: no version moved between approval and call in these fixtures (same "1").
+            "baseline": NS(version_change=lambda spec, approved, observed: None),
             "output_contract": output_contract, "_guarded_result": lambda value, protocol=None, schema=None: value,
         }
         self.ns = functions("core.py", {"_call_upstream"}, ns)

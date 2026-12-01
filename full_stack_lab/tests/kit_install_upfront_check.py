@@ -191,7 +191,7 @@ class PrepareLoop(unittest.TestCase):
         runner.preparation.update(ready=None, total=None, note="", documents=[])
         self.logged, self.memory = [], (set(), {}, {})
         self.account = SimpleNamespace(pw_dir="/home/managed", pw_uid=2001, pw_gid=2001)
-        self.config = {"uid": 2001, "username": "managed", "local_engine": {"engine": "docker"}}
+        self.config = {"uid": 2001, "username": "managed", "source_root": "/opt/mint/source", "local_engine": {"engine": "docker"}}
         self.listing = {"servers": [entry()]}
         self.patches = [patch.object(runner, "signed", return_value=True),
                         patch.object(runner, "ensure_mounts", return_value=["/home/emp/mcp-docs"]),
@@ -361,7 +361,7 @@ class SignedEndToEnd(unittest.TestCase):
                      signature=base64.b64encode(key.sign(runner.canonical(body))).decode())
         forged = entry(manifest=body, manifest_sha256=runner_digest(body),
                        signature=base64.b64encode(Ed25519PrivateKey.generate().sign(runner.canonical(body))).decode())
-        config = {"uid": os.getuid(), "username": "managed", "manifest_pubkey": pem, "owner_uid": os.getuid()}
+        config = {"uid": os.getuid(), "username": "managed", "manifest_pubkey": pem, "owner_uid": os.getuid(), "source_root": "/opt/mint/source"}
         account = SimpleNamespace(pw_dir=managed, pw_uid=os.getuid(), pw_gid=os.getgid())
         runner.preparation.update(ready=None, total=None, note="", documents=[])
         with patch.object(runner, "engine_configuration", return_value=(["docker"], "host")) as engine,                 patch("pwd.getpwuid", return_value=SimpleNamespace(pw_dir=employee, pw_uid=os.getuid(), pw_gid=os.getgid())):

@@ -6,6 +6,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +33,14 @@ def production_functions(file, names, namespace):
     return namespace
 
 
+# POL-O-09 기준선: 판본 비교는 제품 함수를 잘라 쓰고(app.db를 불러오면 SIEM 시험의 대역 DB가 가려진다),
+# 보안 설정 비교는 o09_baseline_drift_pg_check가 실제 DB로 본다.
+_versions = production_functions("baseline.py", {"known", "version_pinned", "release", "version_change"},
+                                 {"_RELEASE": re.compile(r"v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?")})
+BASELINE = types.SimpleNamespace(known=_versions["known"], version_change=_versions["version_change"],
+                                 security_changes=AsyncMock(return_value=[]), profile=lambda _: {})
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -47,7 +56,8 @@ class Cursor:
 class CatalogDB:
     def __init__(self):
         self.server = {"id": "alpha", "status": "READY", "status_reason": "", "lifecycle": "OPERATING",
-                       "endpoint": "http://unit.invalid", "source_ref": "fixed", "automatic_stop_reason": None}
+                       "endpoint": "http://unit.invalid", "source_ref": "fixed", "automatic_stop_reason": None,
+                       "approved_security": {}}
         self.observed = {name: {"name": name, "description": name, "input_schema": {"type": "object"}} for name in ("a", "b")}
         self.tools = {name: {**tool, "enabled": True, "approved_description_hash": digest(tool["description"]),
                             "approved_schema_hash": digest(tool["input_schema"]), "approved_server_version": "1",
@@ -122,12 +132,13 @@ class SelectiveChecks(unittest.IsolatedAsyncioTestCase):
                     "protocol_version": "2025-11-25"}
         self.ns = production_functions("core.py", {"refresh_catalog", "_contract"}, {
             "asyncio": asyncio, "db": self.db, "canonical_hash": digest, "selective": selective, "Jsonb": lambda value: value,
-            "registry": types.SimpleNamespace(server=lambda _: {"poisoning_review": {}, "endpoint": "http://unit.invalid"}, pinned_protocol=lambda _: "2025-11-25"),
+            "registry": types.SimpleNamespace(server=lambda _: {"poisoning_review": {}, "endpoint": "http://unit.invalid"}, pinned_protocol=lambda _: "2025-11-25",
+                                              runtime_endpoints=lambda: set()),
             "poisoning": types.SimpleNamespace(findings=lambda tool: ["unsafe"] if tool["description"] == "unsafe" else []),
             "upstream": types.SimpleNamespace(release_pool=AsyncMock(), credential_source=lambda *args: "none"), "_discover": discover,
             "ops_response": types.SimpleNamespace(contain_drift=contain, catalog_alerts=AsyncMock()),
-            "disposal": types.SimpleNamespace(blocked=lambda **_: False), "transport_secure": lambda _: True,
-            "egress_allowed": AsyncMock(return_value=True),
+            "disposal": types.SimpleNamespace(blocked=lambda **_: False), "transport_secure": lambda _, registered=False: True,
+            "egress_allowed": AsyncMock(return_value=True), "baseline": BASELINE,
         })
         self.ns["registry"].tool_hashes = digest
         self.ns["registry"].review_matches = lambda *args: False

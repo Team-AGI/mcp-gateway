@@ -88,7 +88,8 @@ class SuggestionCheck(unittest.TestCase):
         scope = intake_proposal.tool_reviews(row(), [TOOL])["lookup"]
         self.assertEqual(scope["destinations"], [])
         self.assertEqual(scope["accepts_from"], [])
-        self.assertTrue(scope["consent"])
+        # d8d8416: the request is the consent; a separate per-tool consent would make the tool uncallable (no consent page).
+        self.assertFalse(scope["consent"])
         self.assertTrue(scope["mask"])
 
     def test_address_tool_gets_its_server_and_contract_hosts_as_a_suggestion(self):

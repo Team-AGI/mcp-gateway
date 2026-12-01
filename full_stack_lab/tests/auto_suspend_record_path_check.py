@@ -21,6 +21,8 @@ import sys
 from types import SimpleNamespace
 import unittest
 
+from app import audit_minimize
+
 LAB = Path(__file__).resolve().parents[1]
 APP = LAB / "gateway" / "app"
 GENESIS = "0" * 64
@@ -175,7 +177,7 @@ def build_core(ledger: Ledger):
         "response_disposition": lambda e: "not_executed", "Jsonb": lambda v: v,
         "db": SimpleNamespace(transaction=ledger.transaction),
         "secret_scan": SimpleNamespace(redact_error=redact_error),
-        "user_suspend": SimpleNamespace(auto_suspend=auto.suspend), "review": review,
+        "user_suspend": SimpleNamespace(auto_suspend=auto.suspend), "review": review, "audit_minimize": audit_minimize,
         "AUTO_SUSPEND_THRESHOLD": 2, "AUTO_SUSPEND_WINDOW_SECONDS": 600, "AUTO_SUSPEND_DURATION_SECONDS": 900,
     }
     return selected(APP / "core.py", ["_record_decision", "_storable", "AUTO_SUSPEND_POLICIES"], namespace)

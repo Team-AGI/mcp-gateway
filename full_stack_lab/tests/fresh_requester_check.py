@@ -98,6 +98,7 @@ class FreshRequesterChecks(unittest.IsolatedAsyncioTestCase):
         self.upstream = NS(session=session, list_all_tools=AsyncMock(side_effect=list_tools), tool_view=lambda _: self.view,
             release_pool=AsyncMock(), content_items=lambda _: [], CONNECT_TIMEOUT=30,
             credential_source=lambda *args: "none", missing_connection=AsyncMock(return_value=False),
+            session_terminated=lambda exc: False,
             CredentialUnavailable=type("CredentialUnavailable", (Exception,), {}))
         self.disposal = NS(blocked=Mock(side_effect=lambda **kw: self.signed_block))
         self.dispatch = NS(record=AsyncMock(return_value=None))
@@ -121,7 +122,8 @@ class FreshRequesterChecks(unittest.IsolatedAsyncioTestCase):
                  "valid_from": (self.now - timedelta(minutes=1)).isoformat(),
                  "valid_until": (self.now + timedelta(minutes=10)).isoformat()}
         validator = lambda _: NS(is_valid=lambda value: isinstance(value, dict))
-        self.pac = production("pac.py", {"build", "ns", "leaves"}, {"db": self.db, "datetime": datetime,
+        self.pac = production("pac.py", {"build", "ns", "leaves", "unconfirmed_write"}, {"db": self.db, "datetime": datetime,
+            "audit_minimize": NS(arguments_digest=lambda arguments: digest(arguments)),
             "time": time, "registry": registry, "ISSUER": "issuer", "AUDIENCE": "audience", "VERSION": "pac15-v1",
             "BROKER": "broker", "scope": lambda *args: scope, "capabilities": lambda: {"execution_profile": {}},
             "delegation": lambda _: {"asserted": False}, "Draft202012Validator": validator, "canonical_hash": digest,
@@ -160,9 +162,18 @@ class FreshRequesterChecks(unittest.IsolatedAsyncioTestCase):
             "_root_cause": lambda exc: type(exc).__name__, "MAX_ARGUMENT_BYTES": 10000,
             "RESERVATION_TTL_SECONDS": 120, "OUTPUT_INSPECTION_TIMEOUT_SECONDS": 10,
             "high_impact": _high_impact(), "APPROVAL_WINDOWS": (0, 10, 30), "APPROVAL_WINDOW_DEFAULT": 30,
-            "APPROVAL_ONE_USE_MINUTES": 10, "logging": __import__("logging")}
+            "APPROVAL_ONE_USE_MINUTES": 10, "logging": __import__("logging"),
+            # POL-E-09·E-18은 e09_path_scope_pg_check·e18_requester_acl_pg_check가 본다. 이 시험의 서버는 공유 계정이 없다.
+            "file_scope": NS(check=lambda *args: None), "requester_acl": NS(check=AsyncMock(return_value=None)),
+            # POL-E-17(용량)·E-04/E-08/E-11(전송 통제)·E-20(본인 확인)도 각자의 PG 시험이 본다. 여기서는 해당 없음.
+            "volume": NS(terms=lambda review: (10 ** 6, 60), used=AsyncMock(return_value=0), fails_closed=lambda _: False,
+                         delivered_items=lambda _: None),
+            "transfer_controls": NS(requested_purpose=lambda *args: None, transfer_record=lambda *args: None,
+                                    verdict=lambda **kwargs: None),
+            "self_confirm": NS(gate=AsyncMock(return_value=("not_required", None))),
+            "baseline": NS(version_change=lambda *args: None)}
         names = {"approve_request", "execute_call", "_call_upstream", "_decision_payload", "local_verdict", "_Laps",
-                 "DispatchRejected", "_open_grant"}
+                 "DispatchRejected", "_open_grant", "VolumeRejected"}
         if GATEWAY:
             from app import endpoint_plane
             self.stack = ExitStack()

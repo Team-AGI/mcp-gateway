@@ -51,6 +51,9 @@ class CatalogDB:
         return {"id": record["id"]}
 
     async def fetch_one(self, query, params):
+        if "SELECT approved_security FROM mcp_servers" in query:
+            # POL-O-09: the approval baseline is the server's current security profile (no setting changed).
+            return {"approved_security": core.baseline.profile(params[0])}
         if "FROM mcp_servers" in query:
             return deepcopy(self.servers.get(params[0]))
         if "FROM catalog_snapshots" in query:

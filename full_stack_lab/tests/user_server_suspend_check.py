@@ -275,7 +275,11 @@ class GateChecks(unittest.IsolatedAsyncioTestCase):
     async def test_observation_mode_does_not_relax_it(self):
         result = await self.call()
         self.assertEqual(result["decision"], "Block")
-        self.mode.assert_not_awaited()
+        # The mode in force is recorded on every row (core.execute_call), but the stop is decided before and
+        # regardless of it: the decision stays a Block under "monitor" and nothing was reserved.
+        self.assertEqual((result["enforcement"], result["policy_id"]), ("monitor", "P-SUSPEND-001"))
+        self.assertIsNone(result["would_decision"])
+        self.reserve.assert_not_awaited()
 
     async def test_other_employee_and_other_server_pass_the_gate(self):
         for user, server in (("emp-b", "gitea"), ("emp-a", "filesystem")):

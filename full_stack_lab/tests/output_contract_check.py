@@ -16,6 +16,12 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from app import baseline as production_baseline
+
+# POL-O-09 기준선: 판본 비교는 제품 함수 그대로 쓰고, 보안 설정 비교는 o09_baseline_drift_pg_check가 실제 DB로 본다.
+BASELINE = SimpleNamespace(known=production_baseline.known, version_change=production_baseline.version_change,
+                           security_changes=AsyncMock(return_value=[]), profile=lambda _: {})
+
 APP = Path(__file__).resolve().parents[1] / "gateway" / "app"
 if not APP.exists():
     APP = Path("/app/app")
@@ -151,7 +157,7 @@ class CatalogContract(unittest.IsolatedAsyncioTestCase):
             "poisoning": SimpleNamespace(findings=lambda _: []),
             "upstream": SimpleNamespace(release_pool=AsyncMock(), credential_source=lambda *args: "none"),
             "ops_response": SimpleNamespace(catalog_alerts=AsyncMock(), contain_drift=AsyncMock()),
-            "review": SimpleNamespace(record_event=AsyncMock())})
+            "review": SimpleNamespace(record_event=AsyncMock()), "baseline": BASELINE})
         for old_schema, approved_hash in [(None, None), (schema, digest(schema))]:
             with self.subTest(old_schema=old_schema):
                 tool = {"name": "read", "description": "Read count", "input_schema": {"type": "object"},
@@ -161,7 +167,8 @@ class CatalogContract(unittest.IsolatedAsyncioTestCase):
                        "observed_description_hash": digest(tool["description"]), "observed_schema_hash": digest(tool["input_schema"]),
                        "observed_server_version": "1", "approved_output_schema_hash": approved_hash,
                        "observed_output_schema_hash": digest(old_schema)}
-                server = {"id": "s", "status": "READY", "status_reason": "", "lifecycle": "OPERATING", "endpoint": "https://invalid.example"}
+                server = {"id": "s", "status": "READY", "status_reason": "", "lifecycle": "OPERATING", "endpoint": "https://invalid.example",
+                          "approved_security": {}}
                 snapshots = []
 
                 async def fetch_one(query, params):

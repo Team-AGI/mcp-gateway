@@ -94,6 +94,11 @@ def scan():
             where = f"{name}:{lineno}"
             if isinstance(value, ast.Constant) and isinstance(value.value, str):
                 literal.setdefault(value.value, []).append(where)
+            elif isinstance(value, ast.IfExp) and all(
+                    isinstance(b, ast.Constant) and isinstance(b.value, str) for b in (value.body, value.orelse)):
+                # `kind='a' if cond else 'b'`: both branches are literals, so both need a label.
+                for branch in (value.body, value.orelse):
+                    literal.setdefault(branch.value, []).append(where)
             elif isinstance(value, ast.Name) and value.id == "kind":
                 forwarded[name] = forwarded.get(name, 0) + 1
             else:

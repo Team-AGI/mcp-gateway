@@ -251,7 +251,7 @@ class DispatchChecks(unittest.IsolatedAsyncioTestCase):
         async def transaction():
             yield SimpleNamespace(execute=AsyncMock(side_effect=execute))
         db = SimpleNamespace(transaction=transaction)
-        mod = production("dispatch.py", {"record", "_Refused", "CATALOG_OK", "_INSERT", "REPLAY"},
+        mod = production("dispatch.py", {"record", "_Refused", "CATALOG_OK", "_INSERT", "UNSETTLED", "_DUPLICATE"},
                          {"db": db, "high_impact": impact, "Jsonb": lambda v: v, "canonical_hash": digest,
                           "IDEMPOTENCY_TTL_SECONDS": 86400})
         return await mod.record("request", "r", approval_id)

@@ -55,7 +55,8 @@ class GatewayDecideOnly(unittest.IsolatedAsyncioTestCase):
                               summary=lambda: "synthetic read")
 
         async def fetch(query, params=()):
-            return {"role": "employee", "status": "active", "synthetic": True} if "principals" in query else None
+            return ({"token": "tok-alice", "role": "employee", "status": "active", "synthetic": True}
+                    if "principals" in query else None)
 
         connection = SimpleNamespace(execute=AsyncMock())
 
@@ -82,7 +83,7 @@ class GatewayDecideOnly(unittest.IsolatedAsyncioTestCase):
                    (core.secret_scan, {"labels": AsyncMock(return_value=[])}),
                    (core.review, {"record_event": AsyncMock()}),
                    (core.tool_sunset, {"check": AsyncMock(return_value=None), "call_verdict": Mock(return_value=None)}),
-                   (core, {"policy_ledger": AsyncMock(), "_reserve_call": AsyncMock(return_value={}),
+                   (core, {"policy_ledger": AsyncMock(), "_reserve_call": AsyncMock(return_value={"duplicate_in_flight": False, "duplicate_unsettled": False}),
                            "_privacy_ignore": Mock(return_value=None), "_contract": AsyncMock(return_value={}),
                            "_relationship_scope": AsyncMock(return_value={}), "_sequence_flags": AsyncMock(return_value=[]),
                            "_flow_sources": AsyncMock(return_value=[]), "_policy": AsyncMock(return_value=policy),

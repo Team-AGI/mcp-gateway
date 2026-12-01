@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
 
+from app import audit_minimize
+
 APP = Path(__file__).resolve().parents[1] / "gateway" / "app"
 if not APP.is_dir():
     APP = Path(__file__).resolve().parents[1] / "app"
@@ -134,7 +136,7 @@ class OutcomePersistence(unittest.IsolatedAsyncioTestCase):
                      "db": SimpleNamespace(transaction=transaction), "datetime": datetime, "UTC": timezone.utc,
                      "hashlib": hashlib, "GENESIS": "0" * 64, "CHAIN_VERSION": 8, "GATEWAY_ENVIRONMENT": "test",
                      "_audit_fingerprint": fingerprint, "Jsonb": lambda v: v, "_audit_payload": lambda v: v,
-                     "response_disposition": lambda v: "returned"}
+                     "response_disposition": lambda v: "returned", "audit_minimize": audit_minimize}
         core = selected("core.py", ["_record_decision", "_storable"], namespace)
         data = event(request_id="request", trace_id="trace", user_token="employee", role="staff",
                      tool_name="read", data_class="public", action="r", reason="allowed")
@@ -158,7 +160,7 @@ class OutcomePersistence(unittest.IsolatedAsyncioTestCase):
         class StatusError(Exception):
             response = SimpleNamespace(status_code=429)
 
-        namespace = {"httpx": SimpleNamespace(HTTPStatusError=StatusError),
+        namespace = {"httpx": SimpleNamespace(HTTPStatusError=StatusError, TimeoutException=type("TimeoutException", (Exception,), {})),
                      "output_contract": selected("output_contract.py", ["WireRejected", "OutputSchemaTooComplex"], {}),
                      "DestinationBlocked": type("DestinationBlocked", (Exception,), {}),
                      "local_verdict": lambda policy, decision, reason, **extra: {

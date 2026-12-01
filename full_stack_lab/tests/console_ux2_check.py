@@ -106,8 +106,13 @@ class ReadModels(unittest.IsolatedAsyncioTestCase):
         async def one(query, params):
             valid_sql(query, params); queries.append((query, params))
             return {"n": 7}
-        async def rows(query, params):
-            valid_sql(query, params); queries.append((query, params))
+        async def rows(query, params=()):
+            valid_sql(query, params)
+            if "FROM alert_recipients" in query:
+                return []
+            queries.append((query, params))
+            if "FROM alert_deliveries" in query:
+                return []  # 전달 상태·수신처는 이 시험의 대상이 아니다(경보 행 조회와 분리).
             return [{"id": i, "origin": "endpoint-listener", "origin_id": "73", "evidence": {"endpoint_id": "ep/1"}}
                     for i in (6, 5, 4)]
         since = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -125,8 +130,8 @@ class ReadModels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queries[0][1], (since, until))
         self.assertIn("a.id < %s", queries[1][0])
         self.assertEqual(queries[1][1], (since, until, 10, 3))
-        self.assertIn("AND NOT (id BETWEEN %s AND %s OR id BETWEEN %s AND %s)", queries[3][0])
-        self.assertEqual(queries[3][1], (0, 1, 3, 6, 6))
+        self.assertIn("AND NOT (id BETWEEN %s AND %s OR id BETWEEN %s AND %s)", queries[4][0])
+        self.assertEqual(queries[4][1], (0, 1, 3, 6, 6))
 
     async def test_bad_time_ranges_fail_before_querying(self):
         aware = datetime.now(timezone.utc)

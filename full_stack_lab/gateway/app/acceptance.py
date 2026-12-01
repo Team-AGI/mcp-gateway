@@ -309,8 +309,12 @@ async def approval_runs_once() -> str:
     retried = await call("employee", "desktop__start_process", args)
     expect(retried.get("upstream_executed") and retried.get("approval_id") == pending["approval_id"],
            f"승인 뒤 다시 호출이 실행되지 않음: {retried.get('decision')} {retried.get('policy_id')}")
-    again = await call("employee", "desktop__start_process", {**args, "command": "echo acceptance-approval-2"})
-    expect(again.get("decision") == "Approval", f"1회 승인이 두 번 쓰임: {again.get('decision')} {again.get('policy_id')}")
+    # 같은 명령을 다시 부른다. 승인 범위 안의 호출이라 다시 승인 대기가 되어야 하고, 쓴 승인으로 실행되면 안 된다.
+    # (능력표에 없는 다른 명령은 승인 대상이 아니라 범위 밖 차단 PAC-01이 먼저 난다.)
+    again = await call("employee", "desktop__start_process", args)
+    expect(again.get("decision") == "Approval" and again.get("approval_id") not in (None, pending["approval_id"])
+           and not again.get("upstream_executed"),
+           f"1회 승인이 두 번 쓰임: {again.get('decision')} {again.get('policy_id')} {again.get('approval_id')}")
     return f"{pending['policy_id']} → 승인 뒤 요청자 재호출 1회 실행, 다음 호출은 다시 승인 대기"
 
 

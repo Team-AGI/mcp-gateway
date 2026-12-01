@@ -211,11 +211,12 @@ class LedgerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.sources(ledger, [("filesystem", 11), ("postgres", 12)], UNRELATED, mode="coarse"),
                          (["filesystem", "postgres"], {"filesystem": ff.MISMATCH, "postgres": ff.UNCHECKED}))
 
-    def test_only_the_word_content_turns_the_narrowing_on(self):
-        for value in (None, "", "coarse", "narrow", "true", "1", "contents"):
-            self.assertEqual(core._flow_match_mode(value), "coarse", value)
-        for value in ("content", " Content ", "CONTENT"):
+    def test_only_the_word_coarse_turns_the_narrowing_off(self):
+        # QA-SA-011: the default is content; "coarse" must be set explicitly (any other value keeps content).
+        for value in (None, "", "narrow", "true", "1", "contents", "content", " Content ", "CONTENT"):
             self.assertEqual(core._flow_match_mode(value), "content", value)
+        for value in ("coarse", " Coarse ", "COARSE"):
+            self.assertEqual(core._flow_match_mode(value), "coarse", value)
 
     async def test_a_read_stored_under_another_pepper_stays_a_source_in_content_mode(self):
         ledger = Ledger()
@@ -283,7 +284,7 @@ class LedgerTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(core.review, "lapse_expired_acceptances", new=AsyncMock()), \
                 patch.object(core, "apply_risk_grace", new=AsyncMock()), \
                 patch.object(core, "renew_approvals", new=AsyncMock()), \
-                patch.object(core.db, "execute", delete), \
+                patch.object(core.call_replay, "cleanup", new=AsyncMock()),                 patch.object(core.db, "execute", delete), \
                 patch.object(core.asyncio, "sleep", new=AsyncMock(side_effect=StopAsyncIteration)):
             with self.assertRaises(StopAsyncIteration):
                 await core.catalog_watch()
@@ -311,7 +312,7 @@ class WiringTest(unittest.IsolatedAsyncioTestCase):
                               dlp=[], notes=[], restrictable=[], primary=SimpleNamespace(id="asset", kind="file", owner_department=None),
                               summary=lambda: "unit")
         async def fetch(query, params=()):
-            return {"role": "employee", "status": "active", "synthetic": True} if "principals" in query else None
+            return {"token": "emp", "role": "employee", "status": "active", "synthetic": True} if "principals" in query else None
         async def record(event, laps):
             return {**event, "decision_id": 7}
         captured = {}
@@ -335,9 +336,11 @@ class WiringTest(unittest.IsolatedAsyncioTestCase):
                    # policy path under test never runs. The DB-side expiry is out of scope here.
                    (core.user_suspend, {"expire": AsyncMock(return_value=None)}),
                    (core.consent, {"missing": AsyncMock(return_value=None)}),
+                   # POL-E-17 counts what a read delivers against its window; the count query is not under test here.
+                   (core.volume, {"used": AsyncMock(return_value=0)}),
                    (core.privacy, {"analyze": AsyncMock(return_value=[])}),
                    (core.secret_scan, {"labels": AsyncMock(return_value=[])}),
-                   (core, {"policy_ledger": AsyncMock(), "_reserve_call": AsyncMock(return_value={}),
+                   (core, {"policy_ledger": AsyncMock(), "_reserve_call": AsyncMock(return_value={"duplicate_in_flight": False, "duplicate_unsettled": False}),
                            "_privacy_ignore": Mock(return_value=None), "_contract": AsyncMock(return_value={}),
                            "_relationship_scope": AsyncMock(return_value={}), "_sequence_flags": AsyncMock(return_value=[]),
                            "_policy": judge, "enforcement_mode": AsyncMock(return_value="enforce"),
