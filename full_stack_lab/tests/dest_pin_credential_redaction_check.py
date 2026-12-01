@@ -382,6 +382,7 @@ class ManagedKitCredentials(unittest.IsolatedAsyncioTestCase):
                                        "checked_codex_text": lambda p: p.read_text(encoding="utf-8") if p.exists() else "",
                                        "STATE": folder / "state",
                                        "with_codex_block": lambda current, block: current + block,
+                                       "apply_desktop_policy": lambda: False,  # HKLM 레지스트리: claude_desktop_policy_check
                                        "write_file": lambda p, text: p.write_text(text, encoding="utf-8")})
                     writer.apply_policy({}, policy)
                 self.assertTrue(list(folder.iterdir()))
