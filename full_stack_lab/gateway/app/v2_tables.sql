@@ -167,6 +167,7 @@ CREATE TABLE IF NOT EXISTS endpoint_mcp_requests (
   closed_at timestamptz
 );
 CREATE INDEX IF NOT EXISTS endpoint_mcp_requests_open_idx ON endpoint_mcp_requests(status, created_at DESC);
+ALTER TABLE endpoint_mcp_requests ADD COLUMN IF NOT EXISTS intake_id uuid REFERENCES mcp_intake_requests(id);
 
 -- Endpoint evidence: where a stored observation came from and whether the stored form
 -- is the form the agent said it sent. NULL origin/provenance = rows written before these columns existed.
@@ -256,7 +257,7 @@ ALTER TABLE mcp_tools ADD COLUMN IF NOT EXISTS scope_review jsonb;
 CREATE TABLE IF NOT EXISTS approval_events (
   id bigserial PRIMARY KEY,
   kind text NOT NULL,
-  outcome text NOT NULL CHECK (outcome IN ('recorded', 'approved', 'rejected', 'refused', 'held')),
+  outcome text NOT NULL,
   target_kind text NOT NULL,
   target_id text NOT NULL,
   actor text NOT NULL,
@@ -265,6 +266,9 @@ CREATE TABLE IF NOT EXISTS approval_events (
   scope jsonb NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE approval_events DROP CONSTRAINT IF EXISTS approval_events_outcome_check;
+ALTER TABLE approval_events ADD CONSTRAINT approval_events_outcome_check
+  CHECK (outcome IN ('recorded', 'approved', 'rejected', 'refused', 'held', 'forced'));
 CREATE INDEX IF NOT EXISTS approval_events_target_idx ON approval_events(target_kind, target_id, id);
 
 -- A decision row that is known to be invalid stays in the ledger (its hash chain must not
@@ -322,6 +326,9 @@ CREATE INDEX IF NOT EXISTS dispatch_intents_unsettled_idx
   ON dispatch_intents(user_token, fingerprint) WHERE state IN ('pending','uncertain');
 CREATE INDEX IF NOT EXISTS dispatch_intents_server_idx ON dispatch_intents(server_id, attempted_at DESC);
 CREATE INDEX IF NOT EXISTS dispatch_intents_replay_idx ON dispatch_intents(user_token, fingerprint);
+ALTER TABLE dispatch_intents ADD COLUMN IF NOT EXISTS idempotency_key_hash text;
+CREATE INDEX IF NOT EXISTS dispatch_intents_key_idx
+  ON dispatch_intents(user_token, idempotency_key_hash) WHERE idempotency_key_hash IS NOT NULL;
 
 -- Connection-pool closures. A cutover or a revoked principal is decided in one process
 -- while every process holds warm upstream connections; the others read these rows.
@@ -380,6 +387,30 @@ CREATE TABLE IF NOT EXISTS user_consents (
 );
 -- What the employee is shown and agrees to: the reviewed terms the hash stands for.
 ALTER TABLE user_consents ADD COLUMN IF NOT EXISTS terms jsonb NOT NULL DEFAULT '{}'::jsonb;
+-- POL-R-21: the server the employee agreed to, as shown (provider, address). A consent covers that server only.
+ALTER TABLE user_consents ADD COLUMN IF NOT EXISTS server_terms jsonb;
+ALTER TABLE user_consents ADD COLUMN IF NOT EXISTS server_hash text;
+
+-- POL-E-20: the requester's own confirmation of one deleting, sharing or sending call, bound to its values.
+CREATE TABLE IF NOT EXISTS self_confirmations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_token text NOT NULL,
+  server_id text NOT NULL,
+  tool_name text NOT NULL,
+  operation text NOT NULL,
+  target text NOT NULL DEFAULT '',
+  recipient text NOT NULL DEFAULT '',
+  arguments_sha256 text NOT NULL,
+  display jsonb NOT NULL DEFAULT '{}'::jsonb,
+  status text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'CONFIRMED', 'REJECTED', 'USED', 'EXPIRED')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  decided_at timestamptz,
+  used_at timestamptz,
+  expires_at timestamptz NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS self_confirmations_open_idx ON self_confirmations
+  (user_token, server_id, tool_name, operation, target, recipient, arguments_sha256) WHERE status IN ('PENDING', 'CONFIRMED');
+CREATE INDEX IF NOT EXISTS self_confirmations_user_idx ON self_confirmations(user_token, created_at DESC);
 
 -- New ledger snapshots only; older rows remain untouched and are projected at read time.
 ALTER TABLE decisions ADD COLUMN IF NOT EXISTS outcome jsonb;
@@ -497,3 +528,21 @@ CREATE TABLE IF NOT EXISTS user_upstream_credentials (
   last_used_at timestamptz,
   PRIMARY KEY (principal, endpoint)
 );
+
+-- POL-E-22: the answer a completed write gave, kept so that the same request sent again
+-- is answered from here instead of being run twice. Operational data, not audit: the
+-- ledger keeps only the digest of the answer. Rows are removed when they expire.
+CREATE TABLE IF NOT EXISTS call_replays (
+  user_token   text NOT NULL,
+  replay_key   text NOT NULL,
+  fingerprint  text NOT NULL,
+  request_id   uuid NOT NULL,
+  server_id    text NOT NULL,
+  tool_name    text NOT NULL,
+  result       jsonb NOT NULL,
+  masked_types jsonb NOT NULL DEFAULT '[]',
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  expires_at   timestamptz NOT NULL,
+  PRIMARY KEY (user_token, replay_key)
+);
+CREATE INDEX IF NOT EXISTS call_replays_expiry_idx ON call_replays(expires_at);

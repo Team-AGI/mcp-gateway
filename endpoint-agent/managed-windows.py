@@ -1026,7 +1026,7 @@ def serve(args):
         subprocess.run(['icacls', str(path), '/grant:r', f"*{config['sid']}:(OI)(CI)RX", '/Q'],
                        check=True, capture_output=True)
         return source_protected(path)
-    runner_config={**config, "uid":None, "source_root":str(source_root),
+    runner_config={**config, "uid":None, "source_root":str(source_root), "sandbox_root":str(STATE / "sandbox" / config["sid"]),
                    "source_protected":source_protected, "source_seal":source_seal}
     for target in (runner.run, runner.prepare):
         threading.Thread(target=target, args=(runner_config, request, record), daemon=True).start()
@@ -1174,6 +1174,15 @@ def rollback(args):
         keep_backup(path)
         raise
     powershell(STOP_SERVICE, {"name": TASK.format(user=args.user.lower()), "rules": [f"MCPGW-{args.user}-{r}" for r in RULES]})
+    sandbox = STATE / "sandbox" / config["sid"]
+    if sandbox.is_dir():
+        # 로컬 MCP 서버용 AppContainer 프로필과 그 SID에 준 폴더 권한을 되돌린다.
+        spec = importlib.util.spec_from_file_location("stdio_windows", Path(__file__).with_name("stdio_windows.py"))
+        stdio = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stdio)
+        if not stdio.release_all(sandbox):
+            raise OSError("로컬 MCP 격리 프로필 또는 폴더 권한을 되돌리지 못했습니다")
+        shutil.rmtree(sandbox, ignore_errors=True)
     tray = PROGRAM_DATA / "MCPGatewayManagedTray" / config["sid"]
     if tray.is_dir():
         from windows_status import publish
@@ -1221,6 +1230,20 @@ def prune_empty_folders():
 
 
 def uninstall(args):
+    # 트레이의 「제거」: 서버의 장치 등록도 함께 해제한다. 서버에 닿지 않아도 PC 제거는 계속한다.
+    try:
+        config = json.loads((STATE / args.user.lower() / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        config = {}
+    if config.get("device_key") and config.get("gateway_url"):
+        try:
+            request(config, "/api/endpoint/self/revoke", {}, deadline=time.monotonic() + 10)
+            print("서버의 장치 등록을 해제했습니다")
+        except urllib.error.HTTPError as exc:
+            print("서버에서 이미 등록 해제된 장치입니다" if exc.code == 401
+                  else f"서버 등록 해제 실패(HTTP {exc.code}): 관리자 콘솔에서 등록 해제하세요")
+        except Exception as exc:  # noqa: BLE001
+            print(f"서버에 연결하지 못해 등록 해제를 못 했습니다({type(exc).__name__}): 관리자 콘솔에서 등록 해제하세요")
     rollback(args)
     prune_empty_folders()
 

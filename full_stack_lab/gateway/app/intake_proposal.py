@@ -8,6 +8,40 @@ import re
 from urllib.parse import urlsplit
 
 
+def github_repository_url(value: str) -> str:
+    """Accept a repository identity, not an arbitrary URL the service might fetch."""
+    parsed = urlsplit(value.strip())
+    pieces = [piece for piece in parsed.path.split("/") if piece]
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in {"github.com", "www.github.com"}
+        or parsed.username
+        or parsed.password
+        or parsed.port
+        or parsed.query
+        or parsed.fragment
+        or not (len(pieces) == 2 or (len(pieces) >= 5 and pieces[2] == "tree"))
+    ):
+        raise ValueError("https://github.com/조직/저장소 형식의 URL만 제출할 수 있습니다.")
+    owner, repository = pieces[:2]
+    repository = repository.removesuffix(".git")
+    if not owner or not repository or any(part in {".", ".."} for part in (owner, repository)):
+        raise ValueError("유효한 GitHub 조직과 저장소 이름을 입력하세요.")
+    return f"https://github.com/{owner}/{repository}"
+
+
+def github_repository_path(value: str) -> str:
+    """공식 서버 모음처럼 한 저장소에 여러 MCP가 있으면 `.../tree/<브랜치>/<경로>`로 그중 하나를 신청한다.
+
+    복제·검사는 저장소 전체로 그대로 하고, 경로는 같은 저장소의 서로 다른 서버를 구분하는 신청 정보다.
+    """
+    pieces = [piece for piece in urlsplit(value.strip()).path.split("/") if piece]
+    path = "/".join(pieces[4:]) if len(pieces) >= 5 and pieces[2] == "tree" else ""
+    if path and not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)*", path):
+        raise ValueError("저장소 안 경로는 영문·숫자·._- 로 된 폴더 경로여야 합니다.")
+    return path
+
+
 def digest(value: dict) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
                                      default=str).encode()).hexdigest()
@@ -30,8 +64,10 @@ def action(tool: dict) -> str:
     arguments = " ".join((tool.get("input_schema") or {}).get("properties") or {})
     if hints.get("destructivehint") is True or re.search(r"command|script|shell|exec", arguments, re.I):
         return "x"
-    return tool.get("suggested") if tool.get("suggested") in {"r", "w", "x"} else (
-        "r" if hints.get("readonlyhint") is True else "x" if hints.get("openworldhint") is True else "w")
+    if tool.get("suggested") in {"r", "w", "x"}:
+        return tool["suggested"]
+    from .core import suggested_action  # the same rule as observation, including the read-verb names
+    return suggested_action(tool.get("annotations"), tool.get("name") or "")
 
 
 def risk_input(row: dict, tools: list[dict]) -> dict:
@@ -74,11 +110,12 @@ def tool_reviews(row: dict, tools: list[dict], addressed: frozenset | set = froz
     # Only tools with an address argument get suggested destinations; an argument name alone grants nothing.
     # The transfer grade follows the request's data grade: PAC-12 pairs destination and grade exactly, so a
     # 「내부」 server proposed at 「공개」 would block every call to its approved destination. 「중요」 never transfers.
-    grade = row.get("data_class") if row.get("data_class") in ("public", "nonimportant") else "public"
+    stated = row.get("data_class") or (row.get("risk_input") or {}).get("data_class")
+    grade = stated if stated in ("public", "nonimportant") else "public"
     return {t["name"]: {"purpose": row["purpose"][:200], "asset": row["display_name"][:200],
                         "destinations": suggested_destinations(row, t) if t["name"] in addressed else [],
                         "inputs": list((t.get("input_schema") or {}).get("properties") or {}),
-                        "mask": True, "grade": grade, "accepts_from": [], "consent": True}
+                        "mask": True, "grade": grade, "accepts_from": [], "consent": False}
             for t in tools}
 
 
@@ -142,3 +179,15 @@ def _official(row: dict) -> bool:
 def local_run_status(row: dict) -> str:
     """제안을 못 하는 공식 이미지의 이유를 짧은 상태 문구로. 제안이 있거나 모르는 경로면 빈 문자열."""
     return ROOT_ONLY_STATUS if _official(row) and (row.get("repository_path") or "").strip("/") in ROOT_ONLY_IMAGES else ""
+
+
+def managed_source_spec(row: dict) -> dict | None:
+    """승인 한 번으로 신청자 PC에서 돌릴 실행 사양. 공급망 검사가 만든 소스·잠금·진입 파일을 그대로 쓴다.
+
+    저장소별 예외 규칙은 두지 않는다. 진입 파일을 찾지 못한 소스는 CLIMINT 내려받기만 된다."""
+    generated = (row.get("evidence") or {}).get("endpoint_source") or {}
+    if (row.get("intake_kind") != "repository" or generated.get("commit") != row.get("commit_sha")
+            or not generated.get("entrypoint") or (generated.get("runtime") == "python" and not generated.get("locks"))):
+        return None
+    return {**_LOCAL, "source": {**generated, "sha256": ((row.get("provenance") or {}).get("artifact") or {}).get("sha256")},
+            "reason_text": (row.get("purpose") or "신청자 PC에서 실행")[:200]}
