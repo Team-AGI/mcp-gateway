@@ -6,7 +6,6 @@ const CONFIRM_STATUS = { PENDING: ["alert", "확인 필요"], CONFIRMED: ["allow
   USED: ["outline", "실행됨"], EXPIRED: ["outline", "만료"] };
 const OPERATION = { delete: "삭제", share: "공유·권한 부여", transfer: "외부 전송", confirm: "본인 확인 지정" };
 
-// 본인 확인 요청: what the person is about to allow, in the values the call carries; long values fold.
 export function confirmPanel(c, rows) {
   const pending = rows.filter((r) => r.status === "PENDING");
   const table = (list) => c.html`<table class="data"><thead><tr><th>작업</th><th>대상</th><th>수신자</th><th>주요 인자</th><th>상태</th><th>시각</th><th></th></tr></thead><tbody>

@@ -77,7 +77,8 @@ test("repository without execution contract exposes no local execution controls"
 
 test("intake form uses a data grade and tools rather than six risk questions", () => {
   const form=source.slice(source.indexOf('data-form="intake"'),source.indexOf('const TRANSPORT ='));
-  assert.match(form, /name="data_class"[^>]*aria-describedby="intake-data_class-error"/);
+  assert.match(form, /<label>데이터 등급<select name="data_class">/);
+  assert.ok(form.includes("data-intake-data-class"));
   assert.ok(form.includes("data-requested-tools"));
   assert.ok(!form.includes("riskFields()"));
   assert.ok(!form.includes("???"));

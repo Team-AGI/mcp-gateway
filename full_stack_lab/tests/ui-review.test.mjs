@@ -20,6 +20,9 @@ const policyLabel = (id) => id;
 const CHECK_LABEL = {};
 const ALERT_KIND = {'unapproved-endpoint-mcp': '미등록 MCP 사용'};
 const alertsSeen = () => [];
+const recipientsPanel = () => '';
+const ago = (value) => '전:' + value;
+${section("const DELIVERY_TIER =", "const deliveryList")}
 ${section("function shadowLink(", "async function refreshBadges(")}
 ${section("const decisionReason =", "const VALIDITY =")}
 ${section("function alertGroups(", "let policyEvidence = {};")}

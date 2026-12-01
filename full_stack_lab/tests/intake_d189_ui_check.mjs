@@ -58,7 +58,7 @@ test("a request without a stated input or proposal shows a hold, never a tier or
   assert.equal(list.cell(hold), "<span>보류</span><span class=\"sub\">승인 —</span>");
   assert.ok(!list.cell({ ...hold, status: "APPROVED" }).includes("승인"));
   assert.ok(!list.cell(hold).includes("입력 필요"));
-  assert.ok(list.view(hold.risk).includes("보류"));
+  assert.ok(list.view(hold.risk).includes("입력 대기"));
   assert.ok(list.view(hold.risk).includes("산정 점수</dt><dd>—"));
 });
 

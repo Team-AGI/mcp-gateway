@@ -19,6 +19,8 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import quote
 
+from app import intake_proposal
+
 SOURCE = Path(__file__).resolve().parent.parent / "gateway/app/agent_service.py"
 TREE = ast.parse(SOURCE.read_text(encoding="utf-8"))
 COMMIT = "a" * 40
@@ -61,7 +63,7 @@ def load():
                  UTC=timezone.utc, quote=quote, HTTPException=HTTPException, StreamingResponse=StreamingResponse,
                  BackgroundTask=BackgroundTask, Depends=lambda fn: fn, Header=lambda **kw: None,
                  CONSOLE_SCOPE="console", GITEA_ORG="mcp", MCP_SOURCE_MAX_BYTES=8,
-                 MCP_SOURCE_DOWNLOAD_SLOTS=asyncio.Semaphore(2))
+                 MCP_SOURCE_DOWNLOAD_SLOTS=asyncio.Semaphore(2), intake_proposal=intake_proposal)
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), scope)
     return scope
 
@@ -85,6 +87,9 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
         self.queries = []
 
         async def fetch_all(query, params):
+            # 소스 배포 승인(source_approval) 목록은 따로 조회한다. 이 시험의 신청은 실행 승인만 있다.
+            if "source_approval" in query:
+                return []
             self.queries.append((query, params))
             return [copy.deepcopy(self.row)]
 

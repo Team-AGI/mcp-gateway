@@ -23,16 +23,23 @@ async def reserve(token, server, tool, arguments, rid=None, action="r"):
 
 
 async def completed_write_replay():
-    token, args = "u-completed", {"x": "completed"}
+    # POL-E-22(#23): 완료된 쓰기는 같은 실행 ID(멱등 키)로 다시 올 때만 중복이다. 키 없는 같은 내용은 새 작업이다.
+    # 결과를 모르는 쓰기(pending·uncertain)는 키와 상관없이 같은 내용을 계속 막는다.
+    token, args, key = "u-completed", {"x": "completed"}, "job-completed-1"
     await add_principal(token)
     rid, _ = await reserve(token, "srv", "t", args, action="w")
-    CHECKS.ok("first write records an intent", await dispatch.record(rid, "w") is None)
+    CHECKS.ok("first write records an intent", await dispatch.record(rid, "w", idempotency_key=key) is None)
     await core._release_call(rid, 5001, "resolved")
     await db.execute("UPDATE call_reservations SET expires_at=now()-interval '1 day' WHERE request_id=%s", (rid,))
     retry, context = await reserve(token, "srv", "t", args, action="w")
-    CHECKS.ok("completed write stays duplicate after lease expiry", context["duplicate_in_flight"])
-    CHECKS.ok("final dispatch also refuses completed write", await dispatch.record(retry, "w") == "duplicate")
+    CHECKS.ok("completed write without a key is new work after lease expiry", not context["duplicate_in_flight"])
+    CHECKS.ok("final dispatch refuses the same key for a completed write",
+              await dispatch.record(retry, "w", idempotency_key=key) == "duplicate-completed")
     await core._release_call(retry)
+    changed, context = await reserve(token, "srv", "t", {"x": "changed"}, action="w")
+    CHECKS.ok("the same key for different arguments is a key conflict",
+              await dispatch.record(changed, "w", idempotency_key=key) == "key-conflict")
+    await core._release_call(changed)
     read, context = await reserve(token, "srv", "t", args, action="r")
     CHECKS.ok("completed writes do not prevent a read", not context["duplicate_in_flight"])
     await core._release_call(read)
@@ -43,11 +50,13 @@ async def completed_write_replay():
                      (dispatch.IDEMPOTENCY_TTL_SECONDS + 1, rid))
     later, context = await reserve(token, "srv", "t", args, action="w")
     CHECKS.ok("definite outcome expires at the documented retention boundary", not context["duplicate_in_flight"])
-    CHECKS.ok("write after retention can record", await dispatch.record(later, "w") is None)
+    CHECKS.ok("the same key after retention can record", await dispatch.record(later, "w", idempotency_key=key) is None)
     await core._release_call(later, 5002, "uncertain")
     await db.execute("UPDATE dispatch_intents SET resolved_at=now()-interval '10 years' WHERE request_id=%s", (later,))
     retry, context = await reserve(token, "srv", "t", args, action="w")
     CHECKS.ok("uncertain write does not expire with retention", context["duplicate_in_flight"])
+    CHECKS.ok("an uncertain write refuses the same content under another key",
+              await dispatch.record(retry, "w", idempotency_key="job-completed-2") == "duplicate-uncertain")
     await core._release_call(retry)
     await dispatch.resolve(later, "not_executed", "admin", "synthetic lab: checked no effect")
     fresh, context = await reserve(token, "srv", "t", args, action="w")
@@ -160,7 +169,7 @@ async def unsettled_blocks_identical_write():
     await reservation(rid, "u-g", "srv", "t", fingerprint({"w": 1}))
     await dispatch.record(rid, "w")
     await db.execute("UPDATE call_reservations SET expires_at = now() - interval '1 second' WHERE request_id=%s", (rid,))
-    other, context = await reserve("u-g", "srv", "t", {"w": 1})
+    other, context = await reserve("u-g", "srv", "t", {"w": 1}, action="w")
     CHECKS.ok("a pending intent whose reservation is gone (process died) refuses the identical write", context["duplicate_in_flight"])
     await core._release_call(other)
     CHECKS.ok("it is listed as needing confirmation", any(str(r["request_id"]) == rid for r in await dispatch.uncertain()))

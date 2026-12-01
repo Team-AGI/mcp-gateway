@@ -33,7 +33,7 @@ function build(admin = true, extra = {}) {
     "/gw/endpoint/inventory?classification=shadow,retired-residue": inventory,
     "/api/accounts": { accounts: [] }, "/api/accounts/deleted": { accounts: [] }, "/api/signup-requests": { requests: [] },
     "/api/identity": { provider: "local", bindings: [] }, "/gw/suspensions": { suspensions: [] },
-    "/api/mcp-requests": { requests: [] }, "/api/approved-mcp": { servers: [] },
+    "/api/mcp-requests": { requests: [] }, "/api/self-confirmations": { confirmations: [] }, "/api/approved-mcp": { servers: [] },
     "/api/mcp-catalog/search": { requests: [], registry: [] },
     "/gw/audit/siem": { configured: true, pending: 1, retrying: 0 }, "/gw/audit/incidents": { incidents: [], timer_status: "정상" },
     "/gw/audit/retention": { days: 366, floor_days: 184, jurisdictions: ["EU"] },
@@ -205,7 +205,7 @@ test("동의 직행 필터와 도구별 조작·일괄 확인 취소는 범위�
 });
 
 test("도구 조회 중복·이전 주소의 늦은 응답·실패 뒤 재시도를 처리한다", async () => {
-  const ui = build(false), status = { textContent: "", setAttribute() {} }, tools = { innerHTML: "", replaceChildren() { this.innerHTML = ""; } };
+  const ui = build(false), status = { textContent: "", setAttribute() {}, closest: () => null }, tools = { innerHTML: "", replaceChildren() { this.innerHTML = ""; } };
   const endpoint = { value: "https://one.example/mcp", setAttribute() {} };
   const form = { dataset: {}, elements: { endpoint_url: endpoint, namedItem: () => endpoint }, querySelector: (s) => s === "[data-requested-tools]" ? tools : status };
   const button = { disabled: false, closest: () => form };
@@ -228,7 +228,7 @@ test("신청 실패는 입력과 도구 선택을 남기고 해당 필드를 접
   class Data { get(k) { return values[k] || null; } getAll(k) { return values[k] ? [values[k]] : []; } }
   ui.context.FormData = Data;
   const elements = new Map(), messages = new Map();
-  const item = (m,k) => { if (!m.has(k)) m.set(k, { textContent: "", setAttribute(n,v) { this[n] = v; } }); return m.get(k); };
+  const item = (m,k) => { if (!m.has(k)) m.set(k, { textContent: "", closest: () => null, setAttribute(n,v) { this[n] = v; } }); return m.get(k); };
   const form = { dataset: { discoveredEndpoint: values.endpoint_url }, elements: { namedItem: (k) => k in values ? item(elements,k) : null }, querySelector: (s) => item(messages,s) };
   ui.context.fetch = async () => ({ ok: false, status: 422, headers: { get: () => null }, json: async () => ({ detail: [{ loc: ["body", "display_name"], msg: "validation" }] }) });
   await ui.FORMS.intake(form);
@@ -453,7 +453,7 @@ test("직원에게 감사·동의 관리·공급망 탭과 관리자 조회를 �
   const activity = await ui.ROUTES.activity("", "events", new URLSearchParams("t=events"));
   assert.deepEqual(Array.from(activity.html.tabs, (item) => item.key), ["live", "stats"]);
   const mine = await ui.ROUTES.my("", "history", new URLSearchParams());
-  assert.deepEqual(Array.from(mine.html.tabs, (item) => item.key), ["available", "consent", "mine", "new"]);
+  assert.deepEqual(Array.from(mine.html.tabs, (item) => item.key), ["available", "consent", "confirm", "mine", "new"]);
   assert.equal(mine.html.active, "available");
   assert.ok(ui.calls.every((path) => !/audit|supply-chain|integrations|approvals/.test(path)));
 });
@@ -868,9 +868,10 @@ test("중대 영향 호출은 상세 검토와 기존 증빙 확인을 거쳐 �
   ui.policyDrawer((title, body) => { controls = String(body); });
   await ui.ACTIONS.approval({ dataset: { id: "impact" } });
   assert.match(controls, /data-act="approve"/);
-  ui.approvalActions(async (options) => { asked = options; return new Map([["confirmed", "on"]]); });
+  ui.approvalActions(async (options) => { asked = options; return new Map([["window_minutes", "30"]]); });
   await ui.ACTIONS.approve({ dataset: { id: "impact" } });
-  assert.match(String(asked.fields), /name="confirmed" required/);
+  assert.equal(asked.confirm, "범위 확인 및 승인");
+  assert.match(String(asked.fields), /범위 검토[^]*name="window_minutes"/);
   const request = ui.requests.find((r) => r.url === "/gw/approvals/impact/approve");
   assert.equal(request.method, "POST");
   assert.deepEqual(JSON.parse(request.body), { evidence_sha256: "evidence-proof", reason: "scope_confirmed", window_minutes: 30 });
@@ -1296,7 +1297,7 @@ test("새 신청이 검색보다 먼저이며 직행 값과 첫 필드 포커스
     assert.match(markup, /공개 문서 검색 목적/);
     assert.match(markup, /name="endpoint_request_id" value="request-1"/);
     const addressField = source.includes("github.com") ? "repository_url" : "endpoint_url";
-    assert.ok(markup.includes(`name="${addressField}" aria-invalid="false" aria-describedby="intake-${addressField}-error" type="url" maxlength="${addressField === "repository_url" ? 300 : 500}" placeholder="${addressField === "repository_url" ? "https://github.com/org/repo" : "https://…/mcp"}" value="${source}"`));
+    assert.ok(markup.includes(`name="${addressField}" aria-invalid="false" aria-describedby="intake-${addressField}-error" type="url" required maxlength="${addressField === "repository_url" ? 300 : 500}" placeholder="${addressField === "repository_url" ? "https://github.com/org/repo" : "https://…/mcp"}" value="${source}"`));
     assert.match(markup, /value="streamable-http"[^>]*>웹 연결/);
     assert.match(markup, /value="stdio"[^>]*>프로세스 연결/);
     assert.match(markup, /value="sse"[^>]*>이벤트 스트림/);
@@ -1484,20 +1485,22 @@ const intakeFixture = () => {
 };
 
 test("도입 심사 상세는 검사·범위·공급자·출처를 한 화면에 두고 하단 바에서 승인한다", async () => {
-  const ui = build(true, intakeFixture());
+  const fixture = intakeFixture();
+  fixture["/api/mcp-requests/req1/report"].request.evidence = { risk_assessment: { approvers: ["admin1"] } };
+  const ui = build(true, fixture);
   ui.context.URL = URL;
   const out = await ui.ROUTES.intake("req1", "");
   const page = out.html;
   assert.deepEqual(Array.from(page.tabs, (t) => t.key), ["summary", "scope", "risk", "supplier", "source", "records"]);
-  assert.match(String(page.tabs[0].body), /제안값[^]*docs-1234/);
-  assert.match(String(page.kpis), /위험 등급[^]*높음[^]*승인[^]*1\/2/);
+  assert.match(String(page.tabs[0].body), /신청 정보[^]*서버 ID[^]*docs-1234/);
+  assert.match(String(page.kpis), /위험 등급[^]*높음[^]*승인<\/div><div class="value">1</);
   assert.match(String(page.head), /문서 검색/); assert.match(String(page.head), /href="#\/intake\?t=review"/);
   const tab = (key) => String(page.tabs.find((t) => t.key === key).body);
-  assert.match(tab("scope"), /id="intake-approve"[^]*name="approved_tool" value="lookup"/);
+  assert.match(tab("summary"), /id="intake-approve"[^]*name="approved_tool" value="lookup"/);
   assert.match(tab("supplier"), /예시 주식회사/); assert.doesNotMatch(tab("supplier"), /확인 안 됨/);
   assert.match(tab("source"), /\/git\/mcp\/docs[^]*사내 저장소/);
   const dock = String(out.dock);
-  assert.match(dock, /name="valid_days"/); assert.match(dock, /data-act="intake-reject" data-id="req1"/); assert.match(dock, /data-act="intake-confirm" data-id="req1"/);
+  assert.match(tab("summary"), /name="valid_days"/); assert.match(dock, /data-act="intake-reject" data-id="req1"/); assert.match(dock, /data-act="intake-confirm" data-id="req1"/);
   assert.doesNotMatch(dock + tab("scope"), /location_|위치/);
   ui.approvalActions(async () => null);
   const values = { valid_days: "90", audience: "all" };

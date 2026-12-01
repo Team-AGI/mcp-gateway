@@ -111,7 +111,7 @@ export function setup() {
   if (CASE !== 'list') {
     // A changed seed or policy must fail before it becomes a misleading load result.
     const probe = rpc(connections[0], 'tools/call', callParams(), 'setup');
-    if (!validCall(probe, json(probe))) throw new Error('Expected seed decision/upstream execution not observed');
+    if (!validCall(probe, json(probe))) throw new Error('Expected seed decision/upstream execution not observed: ' + JSON.stringify(json(probe)?.result?._meta?.gateway || json(probe)).slice(0, 600));
   }
   return connections;
 }

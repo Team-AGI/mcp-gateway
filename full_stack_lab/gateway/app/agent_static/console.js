@@ -284,7 +284,6 @@ function ago(value) {
 const json = (v) => html`<pre class="json">${JSON.stringify(v, null, 2)}</pre>`;
 const kv = (pairs) => html`<dl class="kv">${pairs.filter(([, v]) => v !== undefined && v !== null && v !== "")
   .map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>`;
-// 빈 화면에도 다음 행동을 하나 붙인다(LiteLLM판 m.empty와 같은 방식). 실패·필터 결과에는 붙이지 않는다.
 const empty = (text, { filtered = false, failed = false, href = "", action = "" } = {}) => html`<p class="empty" role="${failed ? "alert" : "status"}">${failed ? "조회 실패" : filtered ? "조건에 맞는 결과 없음" : text}${!failed && !filtered && href ? html` <a class="btn sm" href="${href}">${action}</a>` : ""}</p>`;
 const OUTCOME_TONE = [["차단", "Block"], ["승인", "Approval"], ["경보", "Alert"], ["제한", "Restrict"], ["허용", "Allow"]];
 const outcomeDecision = (text) => (OUTCOME_TONE.find(([word]) => String(text || "").includes(word)) || [])[1];
@@ -317,7 +316,6 @@ const icon = (name) => raw(`<svg viewBox="0 0 24 24" fill="none" stroke="current
 let toastTimer;
 function toast(message, bad = false, label = null) {
   const el = $("#toast");
-  // label: a request that succeeded with a result needing attention is not a failed request.
   el.innerHTML = String(kv([["상태", label || (bad ? "요청 실패" : "완료")], [bad && !label ? "사유" : "결과", message]]));
   el.setAttribute("role", bad ? "alert" : "status");
   el.className = bad ? "toast bad" : "toast";
@@ -2090,7 +2088,6 @@ ROUTES.endpoints = async (_, tab, query = new URLSearchParams()) => {
   };
 };
 
-// Why a PC is held and what follows from it, above the individual check results.
 function quarantineNotice(r, events) {
   if (r.managed_state !== "quarantined") return "";
   const last = events.find((e) => e.kind === "quarantined")?.detail || {};
@@ -2446,8 +2443,6 @@ function riskCell(r) {
   waiting &&= k.required > 1;
   return html`${chip(...RISK_TIER[k.tier])}${waiting ? html`<span class="sub">승인 ${k.approvals}/${k.required}</span>` : ""}`;
 }
-// proposed: the tier the approval will record (shown in the header card). When the request's own impact
-// inputs are incomplete, that is the tier shown here too, so the two never disagree.
 function riskView(risk, proposed = null) {
   if (!risk) return empty("기록 없음");
   const tierCell = risk.status === "ok" ? chip(...RISK_TIER[risk.tier])
@@ -4124,7 +4119,6 @@ const ACTIONS = {
       if ((form.dataset.discoveryGeneration || "0") !== generation || form.elements.endpoint_url.value.trim() !== endpoint) return;
       form.querySelector("[data-requested-tools]").innerHTML = String(requestedToolList(found.tools));
       form.dataset.discoveredEndpoint = endpoint;
-      // An earlier "도구 선택 필요" or address error no longer applies once the tools are in.
       for (const name of ["endpoint_url", "requested_tool"]) {
         const error = form.querySelector(`[data-field-error="${name}"]`);
         if (error) error.textContent = "";
@@ -4489,7 +4483,6 @@ const FORMS = {
     const address = remote ? "endpoint_url" : "repository_url";
     const target = String(fd.get(address) || "").trim();
     if (!target) { intakeStatus(form, "주소 입력 필요", address); return; }
-    // The applicant gives the address and the purpose; the tools are looked up here, all selected.
     if (remote && form.dataset.discoveredEndpoint !== target) {
       await ACTIONS["intake-discover"](form.querySelector('[data-act="intake-discover"]'));
       if (form.dataset.discoveredEndpoint !== target) return;  // the lookup's own status says why
@@ -4553,7 +4546,6 @@ document.addEventListener("click", (event) => {
     if (!open.contains(event.target) || event.target.closest(".menu button, .menu a")) open.open = false;
   }
 });
-// 관리 메뉴는 표 카드(overflow)에 잘리지 않도록 버튼 기준 fixed로 배치하고, 아래 공간이 모자라면 위로 연다.
 document.addEventListener("toggle", (event) => {
   const d = event.target;
   if (!d.matches?.("details.row-menu") || !d.open) return;
@@ -4867,8 +4859,6 @@ async function boot() {
   mobile.addEventListener("change", () => setNavCollapsed(mobile.matches || localStorage.getItem(NAV_KEY) === "true"));
   window.addEventListener("hashchange", route);
   await route();
-  // The install guide opens only for a person with no connected PC. A PC that is connected but held (quarantined or
-  // waiting for activation) needs an administrator, not a reinstall; the "내 PC 연결" card says so.
   if (viewer.kit && viewer.managed_required && !(viewer.managed_devices || []).some((d) => d.status === "active")) {
     ACTIONS["pc-kit"]();
   }
