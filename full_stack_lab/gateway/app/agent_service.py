@@ -26,11 +26,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
-from pydantic import Field
+from pydantic import Field, field_validator
 from psycopg.types.json import Jsonb
 
 from . import artifact_provenance, connections, consent, db, idp, oidc, provenance, registry, review, upstream, user_credentials
-from . import intake_proposal, local_jobs, residency, risk_tier, sbom_impact, supplier_assurance
+from . import intake_proposal, local_jobs, residency, risk_tier, sbom_impact, self_confirm, supplier_assurance
 from .release import build_info
 from .system_metrics import SystemMetrics
 from .agent_contract import (ACCOUNT_STATUS_REASON, CONSOLE_SCOPE, StrictModel, ResidencyFields, ToolReview, authenticate,
@@ -38,6 +38,7 @@ from .agent_contract import (ACCOUNT_STATUS_REASON, CONSOLE_SCOPE, StrictModel, 
 from .connectors import router as connectors_router
 from .contract import canonical_hash
 from .destination import registration_endpoint
+from .intake_proposal import github_repository_path, github_repository_url
 from .integrations import router as integrations_router
 from .login_throttle import _login_attempts, login_allowed, record_failed_login
 from .idp import router as idp_router
@@ -108,9 +109,12 @@ async def lifespan(_: FastAPI):
         LOG.exception("root solo mode setting was not recorded in approval_events")
     if os.getenv("MCP_FIELD_MODE") == "1":
         await reconcile_gitea_accounts()
+    publish_pending = asyncio.create_task(publish_previous_source_approvals())
     try:
         yield
     finally:
+        publish_pending.cancel()
+        await asyncio.gather(publish_pending, return_exceptions=True)
         await db.close()
 
 
@@ -254,11 +258,11 @@ class ImpactInput(StrictModel):
 
 
 class McpIntake(StrictModel):
-    display_name: str = Field(min_length=2, max_length=80)
+    display_name: str | None = Field(default=None, min_length=2, max_length=80)
     repository_url: str = Field(default="", max_length=300)
     intake_kind: Literal["repository", "remote-endpoint"] = "repository"
     endpoint_url: str = Field(default="", max_length=500)
-    requested_transport: Literal["streamable-http", "stdio", "sse"]
+    requested_transport: Literal["streamable-http", "stdio", "sse"] | None = None
     purpose: str = Field(min_length=10, max_length=1000)
     # Optional on the wire for older clients; approval holds a request that has none.
     risk_input: ImpactInput | None = None
@@ -266,6 +270,11 @@ class McpIntake(StrictModel):
     requested_tools: list[str] = Field(default_factory=list, max_length=300)
     # An administrator writing up an employee's request from their PC (`mint request`): the employee is the applicant.
     endpoint_request_id: UUID | None = None
+
+    @field_validator("display_name", "purpose", mode="before")
+    @classmethod
+    def strip_intake_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 
 class ExitTermsReview(StrictModel):
@@ -278,40 +287,6 @@ class ExitTermsReview(StrictModel):
 
 class IntakeRejection(StrictModel):
     note: str = Field(min_length=2, max_length=500)
-
-
-def github_repository_url(value: str) -> str:
-    """Accept a repository identity, not an arbitrary URL the service might fetch."""
-    parsed = urlsplit(value.strip())
-    pieces = [piece for piece in parsed.path.split("/") if piece]
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname not in {"github.com", "www.github.com"}
-        or parsed.username
-        or parsed.password
-        or parsed.port
-        or parsed.query
-        or parsed.fragment
-        or not (len(pieces) == 2 or (len(pieces) >= 5 and pieces[2] == "tree"))
-    ):
-        raise ValueError("https://github.com/조직/저장소 형식의 URL만 제출할 수 있습니다.")
-    owner, repository = pieces[:2]
-    repository = repository.removesuffix(".git")
-    if not owner or not repository or any(part in {".", ".."} for part in (owner, repository)):
-        raise ValueError("유효한 GitHub 조직과 저장소 이름을 입력하세요.")
-    return f"https://github.com/{owner}/{repository}"
-
-
-def github_repository_path(value: str) -> str:
-    """공식 서버 모음처럼 한 저장소에 여러 MCP가 있으면 `.../tree/<브랜치>/<경로>`로 그중 하나를 신청한다.
-
-    복제·검사는 저장소 전체로 그대로 하고, 경로는 같은 저장소의 서로 다른 서버를 구분하는 신청 정보다.
-    """
-    pieces = [piece for piece in urlsplit(value.strip()).path.split("/") if piece]
-    path = "/".join(pieces[4:]) if len(pieces) >= 5 and pieces[2] == "tree" else ""
-    if path and not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)*", path):
-        raise ValueError("저장소 안 경로는 영문·숫자·._- 로 된 폴더 경로여야 합니다.")
-    return path
 
 
 async def current_identity(authorization: str | None) -> dict:
@@ -349,6 +324,9 @@ async def login(request: Login, http_request: Request):
     # 같은 토큰을 내부 Gitea(/git) 전용 쿠키로도 준다. Console API는 계속 Bearer만 받으므로 이 쿠키로는
     # Console을 조작할 수 없고, 스크립트도 읽지 못한다(HttpOnly).
     response.set_cookie(GIT_COOKIE, token, max_age=lifetime, path="/git", httponly=True, samesite="lax")
+    if "admin" in user["roles"]:
+        # 추적 화면(/jaeger)도 같은 방식이다. 관리자에게만 준다.
+        response.set_cookie(TRACE_COOKIE, token, max_age=lifetime, path="/jaeger", httponly=True, samesite="lax")
     return response
 
 
@@ -396,7 +374,7 @@ async def me(authorization: str | None = Header(default=None)):
     # 직원도 사내 저장소를 읽을 수 있다. 다운로드는 /auth/gitea가 막는다.
     git_url = os.getenv("GITEA_PUBLIC_URL", "") if field else ""
     # The org page keeps company repositories separate from the personal dashboard.
-    return {**console_user(user), "synthetic": not field,
+    return {**console_user(user), "principal": user["principal"], "solo_approval": review.solo_operator(user), "synthetic": not field,
             "managed_required": user["managed_required"],
             "managed_devices": await db.fetch_all(
                 "SELECT endpoint_id,hostname,managed_state,status,heartbeat_at,last_seen_at FROM endpoint_agents WHERE owner_token=%s AND device_epoch IS NOT NULL",
@@ -611,6 +589,7 @@ async def logout(authorization: str | None = Header(default=None)):
     await db.execute("DELETE FROM agent_revoked_tokens WHERE expires_at < now()")
     response = JSONResponse({"status": "logged_out"})
     response.delete_cookie(GIT_COOKIE, path="/git")
+    response.delete_cookie(TRACE_COOKIE, path="/jaeger")
     return response
 
 
@@ -626,6 +605,25 @@ async def session_activity(authorization: str | None = Header(default=None)):
 # X-WEBAUTH-USER로 돌려주고, Gitea는 Caddy의 고정 IP에서 온 그 헤더만 믿는다. 그래서 Gitea에
 # 들어가는 길은 솔루션 로그인 하나이고, 계정을 중지하면 Gitea도 다음 요청부터 막힌다.
 GIT_COOKIE = "mcpgw_git"
+TRACE_COOKIE = "mcpgw_trace"
+
+
+# Caddy가 /jaeger/* 요청마다 묻는다. 추적 화면은 자체 로그인이 없으므로 콘솔 관리자 세션으로만 연다.
+@app.get("/auth/jaeger", include_in_schema=False)
+async def jaeger_forward_auth(request: Request):
+    user = None
+    if token := request.cookies.get(TRACE_COOKIE):
+        try:
+            user = await authenticated_user(f"Bearer {token}")
+        except HTTPException:
+            user = None
+    if user is None:
+        if "text/html" in request.headers.get("accept", ""):
+            return RedirectResponse("/login?next=/jaeger/", status_code=302)
+        return Response(status_code=401)
+    if "admin" not in user["roles"]:
+        return Response(status_code=403)
+    return Response(status_code=200)
 GITEA_ORG = os.getenv("GITEA_ORG", "mcp")
 # Gitea가 자기 경로로 예약한 이름(models/user/user.go reservedUsernames). 시험 계정 `user`가 여기 걸린다.
 GITEA_RESERVED = {"api", "assets", "attachments", "avatar", "avatars", "captcha", "explore", "ghost",
@@ -778,6 +776,7 @@ def gitea_browse_only(request: Request, *, from_cookie: bool) -> bool:
 class AccountStatus(StrictModel):
     status: Literal["active", "disabled", "locked"]
     note: str = Field(default="", max_length=300)
+    decision_id: int | None = Field(default=None, gt=0)
 
 
 class AccountInvitations(StrictModel):
@@ -923,16 +922,30 @@ async def set_account_status(user_id: str, request: AccountStatus,
         # 마지막 관리자가 스스로를 잠그면 되돌릴 사람이 남지 않는다.
         raise HTTPException(409, "자기 계정은 스스로 중지하거나 잠글 수 없습니다.")
     from . import local_jobs
-    target = await db.fetch_one('SELECT token FROM principals WHERE user_id=%s',(user_id,))
-    if target and request.status!='active':
-        await local_jobs.quiesce(user_token=target['token'])
-    row = await db.fetch_one(
-        """UPDATE principals SET status=%s, status_changed_by=%s, status_changed_at=now()
-           WHERE user_id=%s AND status <> 'deleted'
-           RETURNING token, user_id, email, display_name, role, status, status_changed_by, status_changed_at""",
-        (request.status, user["principal"], user_id))
-    if not row:
+    target = await db.fetch_one("SELECT token FROM principals WHERE user_id=%s AND status <> 'deleted'", (user_id,))
+    if not target:
         raise HTTPException(404, "관리대장에 없는 계정입니다.")
+    scope = {"status": request.status}
+    if request.decision_id is not None:
+        decision = await db.fetch_one(
+            "SELECT id FROM decisions WHERE id=%s AND user_token=%s AND decision='Block'",
+            (request.decision_id, target["token"]))
+        if request.status != "disabled" or not decision:
+            raise HTTPException(409, "이 계정의 차단 기록을 확인할 수 없습니다.")
+        scope["decision_id"] = decision["id"]
+    if request.status != "active":
+        await local_jobs.quiesce(user_token=target['token'])
+    async with db.transaction() as connection:
+        row = await db.fetch_one(
+            """UPDATE principals SET status=%s, status_changed_by=%s, status_changed_at=now()
+               WHERE token=%s AND user_id=%s AND status <> 'deleted'
+               RETURNING token, user_id, email, display_name, role, status, status_changed_by, status_changed_at""",
+            (request.status, user["principal"], target["token"], user_id), connection=connection)
+        if not row:
+            raise HTTPException(404, "관리대장에 없는 계정입니다.")
+        reason = request.note.strip() or (f"호출 #{request.decision_id}" if request.decision_id else None)
+        await review.record_event("account-status", "recorded", "account", row["token"], user["principal"],
+                                  reason=reason, scope=scope, connection=connection)
     if request.status != "active":
         await user_credentials.remove(row["token"], None, "계정 " + ("중지" if request.status == "disabled" else "잠금"), user["principal"])
         await upstream.release_pool(None, row["token"], "principal")
@@ -1270,6 +1283,7 @@ async def intake_rows(user: dict) -> list[dict]:
                       r.commit_sha, r.source_ref, r.evidence, r.validated_at, r.exit_terms, r.internal_repo_url,
                       r.registered_server_id, r.intake_kind, r.endpoint_url, r.provenance, r.risk_input, r.requested_tools,
                       (r.submitted_by = %s OR p.user_id = %s) AS own, s.endpoint AS registered_endpoint,
+                      COALESCE(p.display_name, p.user_id, r.submitted_by) AS submitter_name,
                       EXISTS (SELECT 1 FROM mcp_runtimes rt WHERE rt.intake_id=r.id) AND
                       COALESCE(s.deployment, '') <> 'local' AS endpoint_reapproval_required
                FROM mcp_intake_requests r LEFT JOIN principals p ON p.token = r.submitted_by
@@ -1295,13 +1309,19 @@ async def with_risk(rows: list[dict], counted: bool = False) -> list[dict]:
             firsts.setdefault(event["target_id"], set()).add((event["actor"], event["digest"]))
     for row in rows:
         stated = risk_tier.assess(row.get("risk_input"))
+        defaulted = stated["status"] != "ok"
         suggested = (row.get("evidence") or {}).get("approval_proposal") or {}
-        if stated["status"] != "ok" and suggested.get("blockers") == [] and suggested.get("tools"):
+        collected = ((row.get("evidence") or {}).get("intake_contract") or {}).get("tools")
+        if defaulted and suggested.get("blockers") == [] and suggested.get("tools"):
             # 근거 입력도 제안도 없으면 등급을 매기지 않고 보류로 둔다. 산정하지 않은 값을 결과처럼 적지 않는다.
             stated = suggested.get("risk") or stated
+        elif defaulted and collected:
+            # 신청 때 수집한 원격 계약: 승인 화면이 쓰는 같은 기본값 산정이다.
+            stated = risk_tier.assess(intake_proposal.risk_input(row, collected))
         rule = risk_tier.APPROVAL.get(stated["tier"])
         pending = (row.get("evidence") or {}).get("one_click_pending")
         row["risk"] = {"status": stated["status"], "tier": stated["tier"], "score": stated["score"],
+                       "defaulted": defaulted and stated["status"] == "ok",
                        "missing": stated["missing"], "required": rule and rule["approvers"], "reason": rule and rule["reason"],
                        "approvals": len(pending["approvers"]) if pending else len({actor for actor, digest in firsts.get(str(row["id"]), ())
                                          if digest == stated.get("input_sha256")})}
@@ -1454,16 +1474,20 @@ async def publish_internal_repo(row: dict) -> tuple[str, dict]:
 @app.post("/api/mcp-requests")
 async def create_mcp_request(request: McpIntake, authorization: str | None = Header(default=None)):
     user = await current_identity(authorization)
+    remote = request.intake_kind == "remote-endpoint"
+    transport = request.requested_transport or ("streamable-http" if remote else "stdio")
     try:
         repository_url = github_repository_url(request.repository_url) if request.repository_url else ""
         repository_path = github_repository_path(request.repository_url) if request.repository_url else ""
-        endpoint = registration_endpoint(request.endpoint_url) if request.intake_kind == "remote-endpoint" else None
+        endpoint = registration_endpoint(request.endpoint_url) if remote else None
         if request.intake_kind == "repository" and not repository_url:
             raise ValueError("소스 도입에는 구현 저장소 주소가 필요합니다.")
-        if request.intake_kind == "remote-endpoint" and request.requested_transport != "streamable-http":
+        if remote and transport != "streamable-http":
             raise ValueError("현재 원격 서비스 검토는 Streamable HTTP를 지원합니다. 다른 전송은 아직 검증되지 않았습니다.")
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    inferred_name = urlsplit(endpoint).hostname if endpoint else (repository_path or repository_url).rsplit("/", 1)[-1]
+    display_name = request.display_name or (inferred_name if len(inferred_name) >= 2 else f"{inferred_name} MCP")[:80]
     # 거부(REJECTED)는 사람의 판단이고 실패(FAILED)는 검증이 끝나지 못한 오류다.
     # 둘을 같이 막으면, 스캐너 장애 한 번이 그 저장소를 영구히 신청 불가로 만든다.
     # 실제로 워커의 semgrep이 깨져 있던 동안 들어온 요청이 전부 그렇게 됐다.
@@ -1494,34 +1518,41 @@ async def create_mcp_request(request: McpIntake, authorization: str | None = Hea
         if not asked or not asked["owner_token"]:
             raise HTTPException(409, "이미 처리된 엔드포인트 요청입니다.")
         applicant = asked["owner_token"]
+    collected = {}
     if endpoint:
         found = await gateway_proxy("/api/registry/intake-discover", authorization, "POST", {"endpoint": endpoint}, timeout=45)
         if not request.requested_tools or not set(request.requested_tools) <= {t["name"] for t in found["tools"]}:
             raise HTTPException(422, "필요한 도구를 하나 이상 선택하세요. 도구 목록을 다시 불러오세요.")
+        # The contract read at submission stays with the request, so the review list rates and shows it on
+        # the same basis as the approval screen before anyone opens it (QA-UX-003).
+        collected = {"intake_contract": {
+            "server_name": found.get("server_name"), "version": found.get("version"), "catalog_hash": found.get("catalog_hash"),
+            "collected_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "tools": [t for t in found["tools"] if t["name"] in set(request.requested_tools)]}}
     # Submitting is the applicant's own consent to use this service for this purpose; it is recorded as
     # such, apart from the operator approval that may follow.
     async with db.transaction() as connection:
         row = await (await connection.execute(
             """INSERT INTO mcp_intake_requests(
                      id, submitted_by, display_name, repository_url, requested_transport,
-                     purpose, exit_terms, status, intake_kind, endpoint_url, risk_input, requested_tools, repository_path
-                 ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                     purpose, exit_terms, status, intake_kind, endpoint_url, risk_input, requested_tools, repository_path, evidence
+                 ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                  RETURNING id, display_name, repository_url, repository_path, requested_transport, purpose,
                            status, risk_level, exit_terms, created_at, intake_kind, endpoint_url""",
-            (uuid4(), applicant, request.display_name.strip(), repository_url,
-             request.requested_transport, request.purpose.strip(), Jsonb({}),
+            (uuid4(), applicant, display_name, repository_url,
+             transport, request.purpose, Jsonb({}),
              "HOLD" if endpoint else "VALIDATION_QUEUED", request.intake_kind, endpoint,
              Jsonb(applicant_input), Jsonb(sorted(set(request.requested_tools))),
-             "" if endpoint else repository_path))).fetchone()
+             "" if endpoint else repository_path, Jsonb(collected)))).fetchone()
         if row and request.endpoint_request_id:
             await connection.execute(
-                "UPDATE endpoint_mcp_requests SET status='CLOSED', closed_by=%s, closed_at=now() WHERE id=%s AND status='OPEN'",
-                (user["principal"], str(request.endpoint_request_id)))
+                "UPDATE endpoint_mcp_requests SET status='CLOSED', intake_id=%s, closed_by=%s, closed_at=now() WHERE id=%s AND status='OPEN'",
+                (row["id"], user["principal"], str(request.endpoint_request_id)))
         if row:
             await review.record_event("user-consent", "recorded", "intake", row["id"], applicant,
-                                      applicant=applicant, reason=request.purpose.strip(),
+                                      applicant=applicant, reason=request.purpose,
                                       scope={"kind": request.intake_kind, "target": endpoint or "/".join(filter(None, (repository_url, repository_path))),
-                                             "transport": request.requested_transport}, connection=connection)
+                                             "transport": transport}, connection=connection)
     return {"request": row, "message": "신청했습니다."}
 
 
@@ -2134,6 +2165,31 @@ async def approved_mcp_rows(user: dict, server_id: str | None = None) -> list[di
         approved.append({**row, "valid_until": until.isoformat(), "tools": approved_tools,
                          "execution": "remote" if remote else "pc" if spec.get("local") else
                                       "reapproval"})
+    # A source grant has its own audience and expiry even before a machine can run it.
+    # Never fall back to it for a registered MCP whose execution approval was withdrawn.
+    sources = await db.fetch_all(
+        """SELECT r.id AS intake_id, r.display_name, r.purpose, r.repository_url, r.endpoint_url,
+                  r.intake_kind, r.commit_sha, r.internal_repo_url, r.repository_path, r.evidence->'source_approval' AS grant
+             FROM mcp_intake_requests r
+             JOIN principals p ON p.token=%s AND p.status='active'
+            WHERE r.intake_kind='repository' AND r.status='APPROVED'
+              AND r.registered_server_id IS NULL AND r.internal_repo_url IS NOT NULL
+              AND r.evidence->'source_approval'->>'commit_sha'=r.commit_sha
+              AND r.provenance->'verification'->>'match'='true'
+              AND r.provenance->'verification'->>'sha256'=r.evidence->'source_approval'->>'artifact_sha256'
+              AND (r.submitted_by=p.token OR (%s AND p.role='admin'))
+              AND (NOT ((r.evidence->'source_approval') ? 'risk_acceptance_id') OR EXISTS (
+                    SELECT 1 FROM accepted_risks a WHERE a.intake_id=r.id AND a.commit_sha=r.commit_sha
+                      AND a.id::text=r.evidence->'source_approval'->>'risk_acceptance_id'
+                      AND a.revoked_at IS NULL AND a.expires_at>now()))
+            ORDER BY r.display_name, r.id""", (user["principal"], "admin" in user["roles"]))
+    for row in sources:
+        sid = intake_proposal.server_id({**row, "id": row["intake_id"]})
+        if server_id is not None and sid != server_id:
+            continue
+        until = row["grant"].get("expires_at")
+        if until and datetime.fromisoformat(until) > datetime.now(UTC):
+            approved.append({**row, "server_id": sid, "valid_until": until, "tools": [], "execution": "source"})
     return approved
 
 
@@ -2159,9 +2215,10 @@ async def list_approved_mcp(user: dict = Depends(caller)):
                 source_available = True
             except HTTPException:
                 pass
-        servers.append({key: row[key] for key in ("server_id", "display_name", "commit_sha", "valid_until", "execution")}
+        servers.append({key: row[key] for key in ("server_id", "intake_id", "display_name", "commit_sha", "valid_until", "execution")}
                        | {"source_url": row["endpoint_url"] if row["intake_kind"] == "remote-endpoint" else row["repository_url"],
-                          "connection_url": f"/mcp/{row['server_id']}/", "source_available": source_available,
+                          "connection_url": None if row["execution"] == "source" else f"/mcp/{row['server_id']}/",
+                          "source_available": source_available,
                           "purpose": row.get("purpose") or "", "tools": row["tools"]})
     return {"servers": servers}
 
@@ -2391,7 +2448,7 @@ async def pinned_image(image: str) -> str:
     return f"{name}@{digest}"
 
 
-async def signed_local_run(spec: dict, server_id: str) -> dict:
+async def signed_local_run(spec: dict, server_id: str, *, expires_at: str | None = None) -> dict:
     """승인 화면을 열 때마다 새 서명 세대로 서명한다. 같은 세대의 다른 매니페스트는 게이트웨이가 거부한다."""
     pem = os.getenv("LOCAL_MANIFEST_PRIVATE_KEY", "").replace("\\n", "\n").strip()
     if not pem:
@@ -2401,7 +2458,7 @@ async def signed_local_run(spec: dict, server_id: str) -> dict:
     manifest = {"server_id": server_id, "image": spec["image"], "command": spec["command"], "mounts": spec["mounts"],
                 "env": spec["env"], "reason": {"kind": spec["reason_kind"], "text": spec["reason_text"]},
                 "approval": {"generation": (previous["signature_generation"] + 1) if previous else 1,
-                             "expires_at": (datetime.now(UTC) + timedelta(days=365)).isoformat()}}
+                             "expires_at": expires_at or (datetime.now(UTC) + timedelta(days=365)).isoformat()}}
     if spec.get("source"):
         manifest["source"] = spec["source"]
     errors = local_jobs.manifest_errors(manifest, server_id)
@@ -2477,6 +2534,120 @@ async def set_local_run(request_id: UUID, request: LocalRunSpec, user: dict = De
     return {"local_run": spec, "message": "엔드포인트 실행"}
 
 
+SOURCE_APPROVAL_DAYS = 90
+
+
+async def managed_source_plan(row: dict, decision: dict) -> dict:
+    spec = intake_proposal.managed_source_spec(row)
+    if not spec:
+        return {}
+    source = spec["source"]
+    from . import local_sources
+    if local_sources.source_errors(source):
+        return {}
+    risk_input = {"data_class": (row.get("risk_input") or {}).get("data_class", "nonimportant"),
+                  "personal_data": "general", "external_transfer": False, "permission": "r",
+                  "users": 1, "autonomy": "supervised"}
+    risk = risk_tier.assess(risk_input)
+    if risk["status"] != "ok":
+        return {}
+    # 등급은 등록 때 실제 도구로 다시 매긴다. 여기서는 승인자만 기록한다.
+    approver = decision["actor"]
+    solo_mode = review.solo_mode_enabled()
+    risk.update(approvers=[approver], solo_mode=solo_mode,
+                solo_operator=solo_mode and await review.is_root(approver))
+    manifest = await signed_local_run(spec, intake_proposal.server_id(row), expires_at=decision["expires_at"])
+    return {"local_run": spec, "managed_source": manifest, "managed_source_pending": True,
+            "risk_assessment": risk, "managed_risk_input": risk_input}
+
+
+async def publish_source_approval(row: dict, actor: str) -> None:
+    request_id = row["id"]
+    evidence = row.get("evidence") or {}
+    previous = evidence.get("source_approval") or {}
+    record, attestation_blocker = await collect_proposal_provenance(row, row.get("provenance") or {})
+    gate = await review.intake_gate({**row, "provenance": record})
+    blockers = [item["message"] for item in gate["blockers"]]
+    if attestation_blocker:
+        blockers.append(attestation_blocker)
+    if blockers:
+        raise HTTPException(409, " / ".join(blockers))
+    scanned = intake_proposal.scan_basis(gate)
+    artifact = (record.get("artifact") or {}).get("sha256")
+    now = datetime.now(UTC)
+    if previous and (previous.get("commit_sha") != row["commit_sha"] or previous.get("scan_sha256") != scanned
+                     or previous.get("artifact_sha256") != artifact):
+        raise HTTPException(409, "기존 승인과 검사 결과가 다릅니다. 재검증하세요.")
+    approved_at = datetime.fromisoformat(previous["at"]) if previous else now
+    until = approved_at + timedelta(days=SOURCE_APPROVAL_DAYS)
+    acceptance = (gate.get("critical") or {}).get("acceptance")
+    if acceptance:
+        until = min(until, acceptance["expires_at"])
+    if until <= now:
+        raise HTTPException(409, "소스 승인 기한이 지났습니다. 재검증하세요.")
+    try:
+        internal_url, checked = await publish_internal_repo({**row, "provenance": record})
+    except ProvenanceMismatch as exc:
+        raise HTTPException(409, "배포 파일이 검증한 소스와 다릅니다. 재검증하세요.") from exc
+    decision = {"commit_sha": row["commit_sha"], "scan_sha256": scanned, "artifact_sha256": artifact,
+                "actor": previous["actor"] if previous else actor, "at": approved_at.isoformat(),
+                "expires_at": until.isoformat()}
+    if acceptance:
+        decision["risk_acceptance_id"] = acceptance["id"]
+    record["verification"] = {**(record.get("verification") or {}), **checked, "by": actor, "at": now.isoformat()}
+    plan = await managed_source_plan({**row, "provenance": record}, decision)
+    updated = await review.transition(
+        """UPDATE mcp_intake_requests SET status='APPROVED', evidence=%s, provenance=%s, internal_repo_url=%s,
+                  reviewed_by=%s, reviewed_at=%s, updated_at=now()
+           WHERE id=%s AND status='VALIDATED' AND commit_sha=%s AND evidence=%s AND provenance=%s RETURNING id""",
+        (Jsonb({**evidence, **plan, "source_approval": decision}), Jsonb(record), internal_url, decision["actor"], approved_at,
+         request_id, row["commit_sha"], Jsonb(evidence), Jsonb(row.get("provenance") or {})),
+        kind="intake-source-publish" if previous else "intake-source-approve",
+        outcome="recorded" if previous else "approved", target_kind="intake", target_id=request_id,
+        actor=actor, applicant=row["submitted_by"], scope=decision)
+    if not updated:
+        raise HTTPException(409, "검사 결과가 바뀌었습니다. 보고서를 다시 확인하세요.")
+
+
+async def publish_previous_source_approvals() -> None:
+    try:
+        rows = await db.fetch_all(
+            """SELECT * FROM mcp_intake_requests WHERE intake_kind='repository' AND status='VALIDATED'
+                 AND commit_sha=evidence->'source_approval'->>'commit_sha' AND registered_server_id IS NULL""")
+        for row in rows:
+            try:
+                async with INTAKE_APPROVAL_LOCK:
+                    await publish_source_approval(row, "system")
+            except Exception:
+                LOG.exception("Could not publish previously approved source for intake %s", row["id"])
+        for row in await db.fetch_all(
+                """SELECT * FROM mcp_intake_requests WHERE status='APPROVED' AND registered_server_id IS NULL
+                   AND intake_kind='repository' AND evidence ? 'source_approval'
+                   AND NOT (evidence ? 'managed_source')"""):
+            evidence = row["evidence"]
+            decision = evidence["source_approval"]
+            if not decision.get("expires_at") or datetime.fromisoformat(decision["expires_at"]) <= datetime.now(UTC):
+                continue
+            plan = await managed_source_plan(row, decision)
+            if plan:
+                await db.execute(
+                    """UPDATE mcp_intake_requests SET evidence=%s, updated_at=now()
+                       WHERE id=%s AND status='APPROVED' AND registered_server_id IS NULL AND evidence=%s""",
+                    (Jsonb({**evidence, **plan}), row["id"], Jsonb(evidence)))
+    except Exception:
+        LOG.exception("Could not prepare previously approved sources")
+
+
+@app.post("/api/mcp-requests/{request_id}/source-approve")
+async def approve_intake_source(request_id: UUID, user: dict = Depends(admin_caller)):
+    async with INTAKE_APPROVAL_LOCK:
+        row = await approval_row(request_id, user)
+        if row["intake_kind"] != "repository" or row["status"] != "VALIDATED" or not row.get("commit_sha"):
+            raise HTTPException(409, "저장소 검사가 끝난 신청만 승인할 수 있습니다.")
+        await publish_source_approval(row, user["principal"])
+    return {"message": "승인했습니다. 신청자가 CLIMINT에서 소스를 받을 수 있습니다."}
+
+
 @app.post("/api/mcp-requests/{request_id}/approval-preview")
 async def preview_intake_approval(request_id: UUID, request: ApprovalPreview, user: dict = Depends(admin_caller),
                                   authorization: str | None = Header(default=None)):
@@ -2510,7 +2681,7 @@ async def preview_intake_approval(request_id: UUID, request: ApprovalPreview, us
         found = await gateway_proxy("/api/registry/discover", authorization, "POST", discovery(endpoint, local, request_id),
                                     timeout=local_discover_timeout(local))
     else:
-        blockers.append({"code": "execution-missing", "message": "엔드포인트 실행으로 재승인 필요"})
+        blockers.append({"code": "execution-missing", "message": "실행 등록에는 MCP 실행 설정과 도구 확인이 필요합니다."})
     record = intake_proposal.source_record(row, found) if found else row.get("provenance") or {}
     record, provenance_blocker = await collect_proposal_provenance(row, record)
     if provenance_blocker:
@@ -2523,12 +2694,14 @@ async def preview_intake_approval(request_id: UUID, request: ApprovalPreview, us
     tools = [t for t in (found or {}).get("tools", []) if not requested or t["name"] in requested]
     if requested - {t["name"] for t in tools}:
         blockers.append({"code": "tool-missing", "message": "신청한 도구가 사라졌습니다. 새로 신청하세요."})
-    if not tools:
+    if found is not None and not tools:
         blockers.append({"code": "tools-missing", "message": "도구가 없습니다. 실행 계약을 확인하세요."})
     registry_state = await gateway_proxy("/api/registry", authorization)
     proposed_risk = intake_proposal.risk_input(row, tools)
     addressed = {t["name"] for t in tools if review.has_address_argument(t.get("input_schema"))}
     scopes = intake_proposal.tool_reviews(row, tools, addressed)
+    for name in addressed:
+        scopes[name]["open_addresses"] = True
     proposal = {"server_id": sid, "endpoint": endpoint, "catalog": found, "provenance": record, "basis": intake_proposal.basis(row),
                 "local": local, "local_execution": {k: found.get(k) for k in ("observer_device", "observer_uid", "isolation_scope",
                                                                              "user_mapping", "image_signature")} if local and found else None,
@@ -2632,6 +2805,8 @@ async def approve_and_register(request_id: UUID, request: OneClickApproval, user
                 raise HTTPException(409, "검사 결과가 유효하지 않습니다. 다시 검사하세요.")
             critical = (gate.get("critical") or {}).get("count", 0)
             reason = request.critical_reason.strip() or (pending or {}).get("critical_reason", "")
+            if critical and not reason and review.solo_operator(user):
+                reason = "단독 운영 root 승인: 보고서의 치명적 발견을 확인하고 수용"
             if critical and len(reason) < review.RISK_ACCEPTANCE_MIN_REASON:
                 raise HTTPException(422, "치명적 발견이 있습니다. 수용 사유를 10자 이상 입력하세요.")
             assessed = proposal["risk"]
@@ -2647,7 +2822,8 @@ async def approve_and_register(request_id: UUID, request: OneClickApproval, user
             if assessed.get("tier") not in risk_tier.APPROVAL:
                 raise HTTPException(409, "위험 등급을 산정하지 못했습니다. 다시 열어 확인하세요.")
             # Very high risk asks for a written reason on every approval click.
-            risk_reason = request.risk_reason.strip()
+            risk_reason = request.risk_reason.strip() or (
+                "단독 운영 root 승인: 도구 기본 통과, 필요 시 사후 차단" if solo else "")
             # root in single-operator mode carries out the approval alone (forced); the record keeps solo_operator.
             verdict, message = risk_tier.decide(assessed["tier"], max(len(approvers), risk_tier.APPROVAL[assessed["tier"]]["approvers"])
                                                 if solo else len(approvers), risk_reason)
@@ -2732,14 +2908,15 @@ async def reject_mcp_request(request_id: UUID, request: IntakeRejection, authori
     row = await review.transition(
         """UPDATE mcp_intake_requests
            SET status='REJECTED', review_note=%s, reviewed_by=%s, reviewed_at=now(), updated_at=now()
-           WHERE id=%s AND status IN ('HOLD','VALIDATION_QUEUED','VALIDATED','REMOTE_REVIEWED','FAILED')
+           WHERE id=%s AND (status IN ('HOLD','VALIDATION_QUEUED','VALIDATED','REMOTE_REVIEWED','FAILED') OR
+              (status='APPROVED' AND registered_server_id IS NULL AND evidence ? 'source_approval'))
            RETURNING id, status, review_note, reviewed_by, reviewed_at, submitted_by""",
         (request.note.strip(), user["principal"], request_id),
         kind="intake-reject", outcome="rejected", target_kind="intake", target_id=request_id,
         actor=user["principal"], reason=request.note.strip(),
     )
     if not row:
-        raise HTTPException(409, "승인 전(보류·검증 대기·검증 완료·검증 실패) 요청만 거부할 수 있습니다.")
+        raise HTTPException(409, "심사 중인 요청 또는 배포된 소스 승인을 취소할 수 있습니다.")
     return {"request": row}
 
 
@@ -2787,6 +2964,30 @@ async def decide_consent(consent_id: int, request: ConsentDecision, authorizatio
     row = await consent.decide(consent_id, user["principal"], request.decision)
     if not row:
         raise HTTPException(409, "이미 처리됐거나 본인의 동의 요청이 아닙니다.")
+    return row
+
+
+@app.get("/api/self-confirmations")
+async def my_self_confirmations(authorization: str | None = Header(default=None)):
+    """POL-E-20: only the person's own confirmation requests; an administrator sees nobody else's."""
+    user = await current_identity(authorization)
+    return {"confirmations": await self_confirm.mine(user["principal"])}
+
+
+class SelfConfirmDecision(StrictModel):
+    decision: Literal["confirm", "reject"]
+
+
+@app.post("/api/self-confirmations/{confirmation_id}")
+async def decide_self_confirmation(confirmation_id: UUID, request: SelfConfirmDecision,
+                                   authorization: str | None = Header(default=None)):
+    user = await current_identity(authorization)
+    try:
+        row = await self_confirm.decide(str(confirmation_id), user["principal"], request.decision)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if row.get("forbidden"):
+        raise HTTPException(403, "요청한 본인만 확인할 수 있습니다.")
     return row
 
 

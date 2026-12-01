@@ -181,37 +181,59 @@ class InspectedCaps(unittest.IsolatedAsyncioTestCase):
 
 
 class DispatchBoundary(unittest.IsolatedAsyncioTestCase):
-    def boundary(self, duplicate=False, failure=False):
+    def boundary(self, duplicate=None, failure=False):
+        """`duplicate` is the reason the stored-duplicate query answers with, or None when it finds nothing."""
         queries = []
         async def execute(query, params=None):
             queries.append((query, params))
             if failure:
                 raise OSError("store unavailable")
             row = ({"user_token": "u", "fingerprint": "hash"} if query.startswith("SELECT user_token") else
-                   {"exists": 1} if query.startswith("SELECT 1 FROM dispatch_intents") and duplicate else None)
+                   {"reason": duplicate} if query.startswith("SELECT CASE") and duplicate else None)
             return SimpleNamespace(fetchone=AsyncMock(return_value=row), rowcount=1)
         @asynccontextmanager
         async def transaction():
             yield SimpleNamespace(execute=execute)
-        d = selected("dispatch.py", ["_Refused", "CATALOG_OK", "_INSERT", "REPLAY", "record"],
+        d = selected("dispatch.py", ["_Refused", "CATALOG_OK", "UNSETTLED", "_DUPLICATE", "_INSERT", "record"],
                      db=SimpleNamespace(transaction=transaction, fetch_one=AsyncMock(return_value={
                          "principal": "active", "lifecycle": "OPERATING", "server_status": "READY", "catalog_ok": True})),
-                     IDEMPOTENCY_TTL_SECONDS=86400)
+                     canonical_hash=lambda value: "hash-of-" + str(value), IDEMPOTENCY_TTL_SECONDS=86400)
         return d, queries
 
     async def test_duplicate_write_is_refused_before_intent_insert(self):
-        d, queries = self.boundary(duplicate=True)
-        self.assertEqual(await d.record("new", "w"), "duplicate")
-        self.assertFalse(any(q.startswith("INSERT") for q, _ in queries))
-        self.assertIn("pg_advisory_xact_lock", queries[1][0])
-        self.assertEqual(queries[2][1], ("u", "hash", "new", 86400))
+        # POL-E-22 (58a6f57): a write without an execution id is judged by its fingerprint among pending/uncertain
+        # writes only; a completed write is matched only through the same execution id.
+        for reason in ("duplicate", "duplicate-uncertain"):
+            d, queries = self.boundary(duplicate=reason)
+            self.assertEqual(await d.record("new", "w"), reason)
+            self.assertFalse(any(q.startswith("INSERT") for q, _ in queries))
+            self.assertIn("pg_advisory_xact_lock", queries[1][0])
+            self.assertTrue(queries[2][0].startswith("SELECT CASE"))
+            self.assertEqual(queries[2][1], {"user": "u", "fingerprint": "hash", "request": "new",
+                                             "key_hash": None, "ttl": 86400})
+
+    async def test_the_execution_id_decides_completed_duplicates_and_conflicts(self):
+        for reason in ("duplicate-completed", "key-conflict"):
+            d, queries = self.boundary(duplicate=reason)
+            self.assertEqual(await d.record("new", "w", idempotency_key="k1"), reason)
+            self.assertFalse(any(q.startswith("INSERT") for q, _ in queries))
+            self.assertEqual(queries[2][1]["key_hash"], "hash-of-k1")
+        # No execution id: the same call is not bound to a completed write, so nothing refuses and it is recorded.
+        d, queries = self.boundary()
+        self.assertIsNone(await d.record("new", "w"))
+        self.assertEqual(queries[2][1]["key_hash"], None)
+        self.assertEqual(sum(q.startswith("INSERT") for q, _ in queries), 1)
+        # The id is ignored for a read, which is never bound to anything.
+        d, queries = self.boundary(duplicate="duplicate-completed")
+        self.assertIsNone(await d.record("new", "r", idempotency_key="k1"))
+        self.assertFalse(any(q.startswith("SELECT CASE") for q, _ in queries))
 
     async def test_reads_remain_repeatable_and_first_write_records(self):
         for action in ("r", "w", "x"):
-            d, queries = self.boundary(duplicate=action == "r")
+            d, queries = self.boundary(duplicate="duplicate" if action == "r" else None)
             self.assertIsNone(await d.record("new", action))
             self.assertEqual(sum(q.startswith("INSERT") for q, _ in queries), 1)
-            self.assertEqual(any(q.startswith("SELECT 1 FROM dispatch_intents") for q, _ in queries), action != "r")
+            self.assertEqual(any(q.startswith("SELECT CASE") for q, _ in queries), action != "r")
 
     async def test_store_failure_does_not_admit(self):
         d, _ = self.boundary(failure=True)

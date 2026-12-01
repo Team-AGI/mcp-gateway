@@ -331,7 +331,7 @@ class ManagedFlow(unittest.IsolatedAsyncioTestCase):
                      "HEARTBEAT_INTERVAL": 60, "HEARTBEAT_SECONDS": 180,
                      "db": SimpleNamespace(fetch_all=AsyncMock(return_value=[{"id": "git"}]), fetch_one=AsyncMock(return_value={}))}
         namespace["re"] = __import__("re")
-        policy_module = selected(path, {"managed_policy", "managed_platform", "managed_mode", "json_document", "installed_hash"},
+        policy_module = selected(path, {"managed_policy", "managed_platform", "managed_mode", "json_document", "installed_hash", "blocked_tools"},
                                  namespace)
         device = {**self.device, "device_epoch": "epoch", "local_username": "unit", "local_uid": 1000}
         with patch.dict(sys.modules, {package.__name__: package}), \

@@ -186,26 +186,26 @@ test("대기 시간은 방금·분·시간·일로 줄인다", () => {
   assert.equal(waitText(30000), "방금"); assert.equal(waitText(5 * 60000), "5분"); assert.equal(waitText(3 * HOUR), "3시간"); assert.equal(waitText(50 * HOUR), "2일");
 });
 
-test("내 MCP는 사용 가능한 MCP·내 동의·내 신청·새 신청 네 탭과 동의 상태 열을 둔다", async () => {
+test("내 MCP는 사용 가능한 MCP·내 동의·확인 요청·전체 신청·새 신청 다섯 탭과 동의 상태 열을 둔다", async () => {
   const calls = [];
   const consentTab = { key: "pending", label: "확인 필요", n: 1, hot: true, body: kit.html`<p>동의 본문</p>` };
   const c = { ...kit, viewer: { kit: {}, managed_devices: [{ status: "active", managed_state: "pending" }] }, MANAGED_STATE: { active: "활성", pending: "활성화 대기" },
     INTAKE_STATUS: { HOLD: ["outline", "검토 대기"], REJECTED: ["block", "거부"] }, when: (v) => v, empty: (v) => v, panel: (title, body) => kit.html`<section>${title}${body}</section>`,
     head: (title) => title, page: (value) => value, listToolbar: () => "", approvedMcpSearch: () => "",
-    api: async (path) => { calls.push(path); return path === "/api/mcp-requests" ? { requests: [{ id: 1, status: "HOLD", display_name: "내 신청", review_note: "보완", created_at: "t" }] }
+    api: async (path) => { calls.push(path); return path === "/api/self-confirmations" ? { confirmations: [] } : path === "/api/mcp-requests" ? { requests: [{ id: 1, status: "HOLD", display_name: "내 신청", review_note: "보완", created_at: "t" }] }
       : path === "/api/approved-mcp" ? { servers: [{ server_id: "files" }, { server_id: "docs" }] } : { requests: [], registry: [] }; },
     consentTabs: async () => [consentTab, { key: "history", label: "이력", body: kit.html`<p>이력 본문</p>` }],
     consentRows: () => [{ server_id: "files", status: "PENDING" }, { server_id: "docs", status: "GRANTED" }],
     approvedMcpTable: (servers, _query, consentOf) => kit.html`${servers.map((s) => consentOf(s))}`,
     intakeNewBody: (pre) => kit.html`<form>${pre.name}</form>` };
   const page = (await myRoute(c, "", new URLSearchParams("t=consent"))).html;
-  assert.deepEqual(page.tabs.map((t) => t.key), ["available", "consent", "mine", "new"]);
+  assert.deepEqual(page.tabs.map((t) => t.key), ["available", "consent", "confirm", "mine", "new"]);
   assert.equal(page.active, "available");
   const available = String(page.tabs[0].body);
   assert.match(available, /동의 필요[^]*#\/my\?t=consent&server=files[^]*동의 검토/); assert.match(available, /chip allow">동의함/);
   const consent = page.tabs[1];
   assert.equal(consent.n, 1); assert.equal(consent.hot, true); assert.match(String(consent.body), /동의 본문[^]*이력 본문/);
-  assert.match(String(page.tabs[2].body), /내 신청[^]*검토 대기[^]*보완/);
+  assert.match(String(page.tabs[3].body), /내 신청[^]*관리자 심사 대기[^]*보완/);
   assert.match(String(page.kpis), /활성화 대기[^]*data-act="pc-kit">연결 설정/); assert.match(String(page.kpis), /동의 필요[^]*value">1</); assert.match(String(page.kpis), /진행 중 신청[^]*value">1</);
   assert.ok(!calls.includes("/api/mcp-catalog/search"));
   await myRoute(c, "new", new URLSearchParams("name=Notes"));
@@ -220,7 +220,7 @@ test("내 MCP는 동의 필요·불필요·확인 불가를 구분하고 PC 연�
   const c = { ...kit, viewer: { kit: {}, managed_devices: [{ status: "active", managed_state: "active", hostname: "pc-1", last_seen_at: old }] },
     MANAGED_STATE: { active: "연결됨" }, INTAKE_STATUS: {}, ago: (v) => `ago:${v === old ? "3h" : v}`, when: (v) => v, empty: (v) => v, panel: (title, body) => kit.html`<section>${title}${body}</section>`,
     head: (title) => title, page: (value) => value, listToolbar: () => "", approvedMcpSearch: () => "",
-    api: async (path) => (path === "/api/mcp-requests" ? { requests: [] } : path === "/api/approved-mcp" ? { servers } : { requests: [], registry: [] }),
+    api: async (path) => (path === "/api/self-confirmations" ? { confirmations: [] } : path === "/api/mcp-requests" ? { requests: [] } : path === "/api/approved-mcp" ? { servers } : { requests: [], registry: [] }),
     consentTabs: async () => [{ key: "pending", label: "확인 필요", n: 0, body: "" }, { key: "history", label: "이력", body: "" }],
     consentRows: () => [{ server_id: "need", status: "PENDING" }, { server_id: "ok", status: "GRANTED" }],
     approvedMcpTable: (list, _query, consentOf) => kit.html`${list.map((s) => kit.html`<p data-s="${s.server_id}">${consentOf(s)}</p>`)}`, intakeNewBody: () => "" };
@@ -231,7 +231,7 @@ test("내 MCP는 동의 필요·불필요·확인 불가를 구분하고 PC 연�
   assert.match(body, /data-s="unk"[^]*확인 불가/);
   assert.match(body, /data-s="ok"[^]*동의함/);
   assert.equal(page.tabs[1].n, null);
-  assert.equal(page.tabs[2].label, "전체 신청");
+  assert.equal(page.tabs[3].label, "전체 신청");
   const card = String(page.kpis);
   assert.match(card, /보고 지연[^]*pc-1 · 최근 보고 ago:3h[^]*data-act="pc-kit">연결 설정/);
 });

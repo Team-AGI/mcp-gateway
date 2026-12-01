@@ -8,6 +8,12 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
 
+from app import baseline as production_baseline
+
+# POL-O-09 기준선: 판본 비교는 제품 함수 그대로 쓰고, 보안 설정 비교는 o09_baseline_drift_pg_check가 실제 DB로 본다.
+BASELINE = SimpleNamespace(known=production_baseline.known, version_change=production_baseline.version_change,
+                           security_changes=AsyncMock(return_value=[]), profile=lambda _: {})
+
 APP = Path(__file__).resolve().parents[1] / "gateway" / "app"
 
 
@@ -42,7 +48,8 @@ class D149Transition(unittest.IsolatedAsyncioTestCase):
             yield connection
 
         db = SimpleNamespace(
-            fetch_one=AsyncMock(return_value={"status": "READY", "lifecycle": "OPERATING", "endpoint": "https://unit.invalid"}),
+            fetch_one=AsyncMock(return_value={"status": "READY", "lifecycle": "OPERATING", "endpoint": "https://unit.invalid",
+                                              "approved_security": {}}),
             fetch_all=AsyncMock(return_value=[row]), transaction=transaction,
         )
         function = production_approve_contract({
@@ -57,6 +64,7 @@ class D149Transition(unittest.IsolatedAsyncioTestCase):
             "review": SimpleNamespace(record_event=AsyncMock()),
             "refresh_catalog": AsyncMock(return_value={"status": "READY"}),
             "upstream": SimpleNamespace(release_pool=AsyncMock()),
+            "baseline": BASELINE,
         })
 
         await function("server", "reviewer", "reviewed output schema")

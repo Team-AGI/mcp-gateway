@@ -18,7 +18,9 @@ CORE_FANOUT = frozenset((
     'classify connections consent contract db destination dispatch disposal endpoint_plane flow_fingerprint '
     'high_impact intake_proposal litellm_sync local_jobs mcp_sessions ops_response outcomes output_contract pac '
     'poisoning privacy registry residency retention review risk_tier secret_scan selective supplier_assurance '
-    'tool_sunset upstream user_credentials user_suspend').split())
+    'tool_sunset upstream user_credentials user_suspend '
+    # 11-14 이후 단독형 정책 집행이 core 판정 경로에 붙인 모듈(감사 최소화·기준선·재요청·경로 범위·신청자 ACL·자기 확인·전송·용량).
+    'audit_minimize baseline call_replay file_scope requester_acl self_confirm transfer_controls volume').split())
 # Direct return edges already cut (README appendix D cut-1..cut-6); indirect paths stay allowed.
 CUT = (('agent_contract', 'oidc'), ('idp', 'agent_service'), ('incidents', 'ops_response'), ('registry', 'upstream'),
        ('endpoint_plane', 'idp'), ('endpoint_plane', 'local_jobs'))

@@ -11,6 +11,7 @@ import sqlite3
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock
 from unittest.mock import patch
 
 APP = Path(__file__).resolve().parents[1] / "gateway" / "app"
@@ -150,7 +151,9 @@ class AlertNames(unittest.TestCase):
             return [{"id": 1, "origin": "endpoint-inventory", "origin_id": "73", "hostname": "pc-name",
                      "owner_name": "직원", "evidence": {"endpoint_id": "long-id"}}]
         namespace = {"datetime": datetime, "timedelta": timedelta, "timezone": timezone,
-                     "predicates": lambda **kwargs: None, "db": SimpleNamespace(fetch_one=one, fetch_all=rows)}
+                     "predicates": lambda **kwargs: None, "db": SimpleNamespace(fetch_one=one, fetch_all=rows),
+                     # 경보 전달 상태(POL-O-18)는 o18_alert_delivery_pg_check가 본다.
+                     "alert_delivery": SimpleNamespace(attach=AsyncMock(), health=AsyncMock(return_value={}))}
         exec(compile(ast.Module(body=[alerts], type_ignores=[]), "audit.py", "exec"), namespace)
         result = asyncio.run(namespace["alerts"]())
         self.assertIn("ep.hostname, p.display_name AS owner_name", captured[0])

@@ -152,8 +152,8 @@ field_up() { printf '%s\\n' "$FIELD_TLS_ADDRESSES" "$CONSOLE_URL" "${FIELD_COMPO
         field = (LAB / "compose.field.yaml").read_text(encoding="utf-8")
         deploy = (ROOT / "deploy/compose.yaml").read_text(encoding="utf-8")
         for text, bind in ((field, "APPLIANCE_BIND"), (deploy, "MINT_BIND")):
-            port = "443" if bind == "MINT_BIND" else "${FIELD_HTTPS_PORT:-443}"
-            self.assertIn("IDP_ISSUER: https://${" + bind + ":?}:443" if bind == "MINT_BIND"
+            port = "${MINT_HTTPS_PORT:-443}" if bind == "MINT_BIND" else "${FIELD_HTTPS_PORT:-443}"
+            self.assertIn("IDP_ISSUER: https://${" + bind + ":?}:" + port if bind == "MINT_BIND"
                           else "IDP_ISSUER: https://${APPLIANCE_BIND}:" + port, text)
             self.assertIn("GATEWAY_PUBLIC_MCP_URL: https://${" + bind + "}:" + port + "/mcp/", text)
             self.assertNotIn("tailscaled.sock", text)

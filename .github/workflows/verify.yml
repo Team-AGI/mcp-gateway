@@ -358,7 +358,7 @@ jobs:
           ca=ca/root.crt
           test -s "$ca" && test "$(stat -c %a .env)" = 600 && test "$(stat -c %a initial-admin-password)" = 600
           curl -fsS --cacert "$ca" "$base/api/health" | tee /tmp/health.json
-          python3 -c 'import json; d = json.load(open("/tmp/health.json")); v = open("../VERSION").read().strip(); assert d["status"] == "ok" and d["build"]["revision"].startswith(v + "+g") and d["components"]["jaeger"] is None, d'
+          python3 -c 'import json; d = json.load(open("/tmp/health.json")); v = open("../VERSION").read().strip(); assert d["status"] == "ok" and d["build"]["revision"].startswith(v + "+g") and d["components"]["jaeger"] is True, d'
           ./mint.sh status
           # 게시 포트는 MINT_BIND의 443·3128뿐이다.
           ports="$(docker ps --format '{{.Ports}}' | tr ',' '\n' | grep -- '->' | sed 's/^ *//' | sort -u)"

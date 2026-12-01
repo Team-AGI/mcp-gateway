@@ -134,6 +134,9 @@ services:
       MINT_LITELLM_SYNC_KEY_FILE: ${MINT_LITELLM_SYNC_KEY_FILE:-}
       MINT_LITELLM_ADMIN_KEY: ${MINT_LITELLM_ADMIN_KEY:-}
       TERMINATION_SLA_DAYS: ${TERMINATION_SLA_DAYS:-14}
+      # 실습의 완료 조건·업무 시나리오는 승인 대기 응답을 바로 받아 승인 계약(1회 사용·자기 승인 거부)을 본다.
+      # 운영 기본값(120초 동안 관리자 결정을 기다림)은 tests/approval_hold_check.py가 본다.
+      APPROVAL_HOLD_SECONDS: ${APPROVAL_HOLD_SECONDS:-0}
       REPORT_DIR: /reports
       REGISTRY_DIR: /registry
       # Servers an admin registers from the Console (approved intake → Gateway, D-49).

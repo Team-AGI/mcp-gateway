@@ -75,7 +75,9 @@ class ReviewFixes(unittest.TestCase):
         self.assertIn("if namespace == \"host\":", source)
         self.assertIn("탈출 시 호스트 root", source)
         self.assertIn("WHERE server_id=%s AND device_id=%s AND evidence ? 'isolation'", source)
-        self.assertIn('"user_mapping": isolation.get("uid_map") or "확인 안 됨"', source)
+        # Windows 격리(AppContainer)는 uid 매핑 대신 측정된 프로필을 보이고, 측정이 없으면 여전히 "확인 안 됨".
+        self.assertIn('"user_mapping": isolation.get("uid_map") or (', source)
+        self.assertIn('if isolation.get("sandbox") == "appcontainer" and isolation.get("profile") else "확인 안 됨")', source)
         self.assertIn('principal: str | None = None', source)
 
         console = (APP / "agent_static" / "console.js").read_text(encoding="utf-8")

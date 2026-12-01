@@ -1,7 +1,7 @@
 # MINT 운영 배포. ./mint.sh가 .env를 만들고 이 파일로 스택을 올린다(직접 docker compose를 부를 때도 같은 .env를 쓴다).
 # 서비스·망 이름은 실행기가 찾는 이름과 같다: 실행기는 compose 서비스 이름
 # gateway와 <프로젝트>_edge 망을 찾고, Caddyfile은 corp-git·agent-service·gateway를 이름으로 부른다.
-# 직원 PC·시나리오·MCP 서버·추적 수집기·메일 수신기·로컬 LLM은 넣지 않는다. SSE 전용 진입점(gateway-sse)은
+# 직원 PC·시나리오·MCP 서버·메일 수신기·로컬 LLM은 넣지 않는다. SSE 전용 진입점(gateway-sse)은
 # Caddy가 경로를 주지 않아 밖에서 닿지 않으므로 넣지 않는다.
 # 게시 포트는 Caddy(HTTPS)와 모델 프록시 둘뿐이고 MINT_BIND 한 주소에만 묶는다.
 name: ${MINT_PROJECT:-mint}
@@ -17,7 +17,7 @@ x-gateway-build: &gateway-build
 
 x-gateway-env: &gateway-env
   DATABASE_URL: postgresql://mcp:${POSTGRES_PASSWORD:?}@db:5432/mcp_governance
-  # 판정 풀(tools/call). 관리 풀은 /api/overview·/api/latency·/api/health만 쓴다.
+  # 판정 풀(tools/call)과 콘솔 집계·상태 조회용 풀의 크기를 따로 제한한다.
   DB_POOL_MAX: ${DB_POOL_MAX:-10}
   DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-10}
   DB_POOL_MAX_WAITING: ${DB_POOL_MAX_WAITING:-0}
@@ -33,11 +33,12 @@ x-gateway-env: &gateway-env
   DISPOSAL_PRIVATE_KEY: ${DISPOSAL_PRIVATE_KEY:?}
   DISPOSAL_PUBLIC_KEY: ${DISPOSAL_PUBLIC_KEY:?}
   AGENT_JWT_PUBLIC_KEY: ${AGENT_JWT_PUBLIC_KEY:?}
-  IDP_ISSUER: https://${MINT_BIND:?}:443
+  ROOT_SOLO_APPROVAL: ${ROOT_SOLO_APPROVAL:-1}
+  IDP_ISSUER: https://${MINT_BIND:?}:${MINT_HTTPS_PORT:-443}
   IDP_INTERNAL_URL: http://agent-service:8000
-  GATEWAY_PUBLIC_URL: https://${MINT_BIND}:443
-  GATEWAY_PUBLIC_MCP_URL: https://${MINT_BIND}:443/mcp/
-  CONSOLE_PUBLIC_URL: https://${MINT_BIND}:443/
+  GATEWAY_PUBLIC_URL: https://${MINT_BIND}:${MINT_HTTPS_PORT:-443}
+  GATEWAY_PUBLIC_MCP_URL: https://${MINT_BIND}:${MINT_HTTPS_PORT:-443}/mcp/
+  CONSOLE_PUBLIC_URL: https://${MINT_BIND}:${MINT_HTTPS_PORT:-443}/
   FIELD_PUBLIC_NAME: ${MINT_PUBLIC_NAME:-}
   ENDPOINT_GATEWAY_IPS: ${MINT_BIND}
   ENDPOINT_TAILSCALE_NODE_ID: ${ENDPOINT_TAILSCALE_NODE_ID:-}
@@ -47,7 +48,7 @@ x-gateway-env: &gateway-env
   LOCAL_ENGINE_SETTINGS: ${LOCAL_ENGINE_SETTINGS:-}
   MCP_UPSTREAM_CREDENTIALS_FILE: ${MCP_UPSTREAM_CREDENTIALS_FILE:-}
   USER_CREDENTIAL_KEY: ${USER_CREDENTIAL_KEY:?}
-  FLOW_MATCH_MODE: ${FLOW_MATCH_MODE:-coarse}
+  FLOW_MATCH_MODE: ${FLOW_MATCH_MODE:-content}
   FLOW_FINGERPRINT_PEPPER: ${FLOW_FINGERPRINT_PEPPER:?}
   TERMINATION_SLA_DAYS: ${TERMINATION_SLA_DAYS:-14}
   OPS_AUTO_STOP_SOURCES: ${OPS_AUTO_STOP_SOURCES-drift,anomaly,volume}
@@ -69,12 +70,12 @@ x-gateway-env: &gateway-env
   GITEA_ADMIN_PASSWORD: ${GITEA_ADMIN_PASSWORD:?}
   PRESIDIO_ANALYZER_URL: http://presidio-analyzer:3000
   PRESIDIO_ANONYMIZER_URL: http://presidio-anonymizer:3000
-  # 추적은 고객의 OpenTelemetry 수집기가 있을 때만 켠다. 없으면 상태 점검에서도 빠진다.
-  OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-true}
-  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  # 호출 추적은 함께 설치되는 Jaeger로 보낸다. 외부 OpenTelemetry 수집기를 쓰면 주소만 바꾼다.
+  OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
   OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
   OTEL_SERVICE_NAME: mcp-security-gateway
-  JAEGER_QUERY_URL: ${JAEGER_QUERY_URL:-}
+  JAEGER_QUERY_URL: ${JAEGER_QUERY_URL-http://jaeger:16686/jaeger/api/services}
 
 services:
   db:
@@ -98,7 +99,7 @@ services:
   opa:
     image: openpolicyagent/opa:1.20.2-static@sha256:bb245e9e36be0d0ed486c240b606c56be7aba96014a4a87895fed4ba7a6dfa8d
     restart: unless-stopped
-    command: [run, --server, --addr=0.0.0.0:8181, --set=decision_logs.console=true, --log-level=info, /policy]
+    command: [run, --server, --addr=0.0.0.0:8181, --set=decision_logs.console=true, --log-level=info, /policy, /opa-log-mask.rego]
     healthcheck:
       test: ["CMD", "/opa", "eval", "1"]
       interval: 3s
@@ -106,6 +107,7 @@ services:
       retries: 20
     volumes:
       - ../full_stack_lab/opa:/policy:ro
+      - ./opa-log-mask.rego:/opa-log-mask.rego:ro
     networks: [policy]
 
   presidio-analyzer:
@@ -142,6 +144,7 @@ services:
       opa: {condition: service_healthy}
       presidio-analyzer: {condition: service_healthy}
       presidio-anonymizer: {condition: service_healthy}
+      jaeger: {condition: service_started}
     volumes:
       - ../full_stack_lab/opa:/policy:ro
       - ../full_stack_lab/registry/field:/registry-field:ro
@@ -151,7 +154,7 @@ services:
       - disposal_journal:/disposal
       - upstream_credentials:/run/upstream-credentials:ro
       - ./litellm:/run/mint-litellm:ro
-    networks: [edge, policy, privacy, tools, data, ops]
+    networks: [edge, policy, privacy, tools, data, ops, telemetry]
     <<: *hardened
 
   # 콘솔과 IdP. MCP를 호출하지 않는다. 서명 개인 키는 발급자인 이 서비스만 받는다.
@@ -174,13 +177,13 @@ services:
       MOCK_SSO_PASSWORD: ${MOCK_SSO_PASSWORD:?}
       ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-10}
       REFRESH_TOKEN_HOURS: ${REFRESH_TOKEN_HOURS:-8}
-      IDP_ISSUER: https://${MINT_BIND}:443
+      IDP_ISSUER: https://${MINT_BIND}:${MINT_HTTPS_PORT:-443}
       ENDPOINT_GATEWAY_IPS: ${MINT_BIND}
       ENDPOINT_TAILSCALE_NODE_ID: ${ENDPOINT_TAILSCALE_NODE_ID:-}
       MODEL_PROXY_PORT: ${MODEL_PROXY_PORT:-3128}
       FIELD_CA_FILE: /field-ca/root.crt
       FORWARDED_ALLOW_IPS: ${MINT_NET_PREFIX:-10.246}.1.250
-      ROOT_SOLO_APPROVAL: ${ROOT_SOLO_APPROVAL:-0}
+      ROOT_SOLO_APPROVAL: ${ROOT_SOLO_APPROVAL:-1}
       CONNECTOR_REVIEW_DAYS: ${CONNECTOR_REVIEW_DAYS:-14}
       USER_CREDENTIAL_KEY: ${USER_CREDENTIAL_KEY}
       GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:-}
@@ -198,9 +201,9 @@ services:
       GITEA_ADMIN_URL: http://corp-git:3000
       GITEA_ADMIN_USER: ${GITEA_ADMIN_USER:-mintadmin}
       GITEA_ADMIN_PASSWORD: ${GITEA_ADMIN_PASSWORD}
-      GITEA_PUBLIC_URL: https://${MINT_BIND}:443/git
-      OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-true}
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      GITEA_PUBLIC_URL: https://${MINT_BIND}:${MINT_HTTPS_PORT:-443}/git
+      OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
       OTEL_SERVICE_NAME: agent-service
     depends_on:
       gateway: {condition: service_started}
@@ -216,7 +219,7 @@ services:
       - ./ca:/field-ca:ro
       # 동기화 상태 표시는 매핑만 읽는다. 관리 키는 게이트웨이만 받는다.
       - ./litellm/bindings.json:/run/mint-litellm/bindings.json:ro
-    networks: [edge, data]
+    networks: [edge, data, telemetry]
     <<: *hardened
 
   # 제출된 저장소를 복제·검사만 한다. 정책·도구 망에는 붙지 않는다.
@@ -250,7 +253,7 @@ services:
     environment:
       GITEA__security__INSTALL_LOCK: "true"
       GITEA__database__DB_TYPE: sqlite3
-      GITEA__server__ROOT_URL: https://${MINT_BIND}:443/git/
+      GITEA__server__ROOT_URL: https://${MINT_BIND}:${MINT_HTTPS_PORT:-443}/git/
       GITEA__server__OFFLINE_MODE: "true"
       GITEA__server__DISABLE_SSH: "true"
       GITEA__service__DISABLE_REGISTRATION: "true"
@@ -285,7 +288,7 @@ services:
       gateway: {condition: service_started}
       agent-service: {condition: service_started}
     ports:
-      - "${MINT_BIND}:443:8080"
+      - "${MINT_BIND}:${MINT_HTTPS_PORT:-443}:8080"
     environment:
       FIELD_TLS_ADDRESSES: ${MINT_TLS_ADDRESSES:?}
       APPLIANCE_BIND: ${MINT_BIND}
@@ -299,6 +302,7 @@ services:
       edge:
         # corp-git이 신원 헤더를 믿는 유일한 주소.
         ipv4_address: ${MINT_NET_PREFIX:-10.246}.1.250
+      telemetry: {}
     # 이미지의 caddy 바이너리는 파일 능력을 달고 있어 경계 집합에 이 능력이 없으면 실행되지 않는다.
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE]
@@ -316,8 +320,25 @@ services:
     tmpfs: [/tmp]
     security_opt: ["no-new-privileges:true"]
 
+  # 호출 추적 수집기. 처리 단계를 메모리에 보관하고(재시작하면 비워진다), 콘솔 관리자만 /jaeger/에서 본다.
+  # 공식 기록은 PostgreSQL 감사 원장이 맡는다.
+  jaeger:
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.20.0@sha256:46a886260e04002d8f45e213fc39063fa11a50446048fdaa64786fc0840cb9f8
+    restart: unless-stopped
+    command:
+      - --set=receivers.otlp.protocols.grpc.endpoint=0.0.0.0:4317
+      - --set=receivers.otlp.protocols.http.endpoint=0.0.0.0:4318
+      - --set=extensions.jaeger_query.http.endpoint=0.0.0.0:16686
+      - --set=extensions.jaeger_query.base_path=/jaeger
+    networks: [telemetry]
+    read_only: true
+    tmpfs: [/tmp]
+    <<: *hardened
+
   siem-worker:
     profiles: [siem]
+    deploy:
+      replicas: ${SIEM_WORKERS:-1}
     image: mcpgw/gateway:${MINT_VERSION}
     restart: unless-stopped
     command: ["python", "-m", "app.siem"]
@@ -353,6 +374,9 @@ networks:
   ops:
     internal: true
     ipam: {config: [{subnet: "${MINT_NET_PREFIX:-10.246}.11.0/24"}]}
+  telemetry:
+    internal: true
+    ipam: {config: [{subnet: "${MINT_NET_PREFIX:-10.246}.12.0/24"}]}
 
 volumes:
   db_data: {}

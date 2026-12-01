@@ -467,7 +467,7 @@ class Blocking(unittest.IsolatedAsyncioTestCase):
                    (core.tool_sunset, {"check": AsyncMock(return_value=None), "call_verdict": Mock(return_value=None)}),
                    (core.user_suspend, {"expire": AsyncMock()}),
                    (core.upstream, {"missing_connection": AsyncMock(return_value=missing)}),
-                   (core, {"policy_ledger": AsyncMock(), "_reserve_call": AsyncMock(side_effect=RuntimeError("stop here")),
+                   (core, {"policy_ledger": AsyncMock(), "enforcement_mode": AsyncMock(return_value="enforce"), "_reserve_call": AsyncMock(side_effect=RuntimeError("stop here")),
                            "_decision_payload": AsyncMock(side_effect=record), "_call_upstream": upstream_call})]
         with ExitStack() as stack:
             for target, attributes in changes:

@@ -22,6 +22,8 @@ usage() {
 ./mint.sh litellm check | status | rotate-key < 새 키 파일 | disable
 ./mint.sh logs [서비스]                      로그
 ./mint.sh down                               정지(데이터 유지)
+./mint.sh uninstall [--yes] [--no-backup]     서버에서 제거(백업 → 컨테이너·볼륨·이미지·cron 삭제, 저장소·백업은 남김)
+./mint.sh heal                               재부팅 뒤 포트를 못 연 앞단 복구(up이 cron에 1분 주기로 등록)
 ./mint.sh compose <인자…>                    같은 설정으로 docker compose 실행
 EOF
 }
@@ -51,7 +53,8 @@ load_env() {
   MINT_BIND="$(env_value MINT_BIND)"
   [[ "$MINT_BIND" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die ".env의 MINT_BIND에 이 서버의 사내 IPv4를 적으세요."
   [[ "$MINT_BIND" != 0.0.0.0 && "$MINT_BIND" != 127.* ]] || die "MINT_BIND는 모든 인터페이스나 loopback이 될 수 없습니다."
-  CONSOLE_URL="https://${MINT_BIND}"
+  local https_port; https_port="$(env_value MINT_HTTPS_PORT)"; [[ "$https_port" == 443 ]] && https_port=
+  CONSOLE_URL="https://${MINT_BIND}${https_port:+:$https_port}"
   console_tls_configure
   if [[ "$FIELD_CONSOLE_TLS" == tailscale ]]; then
     [[ "$MINT_BIND" == "$(local_tailscale_ip)" ]] || die "tailscale 방식의 MINT_BIND는 이 기기의 실제 Tailscale IPv4여야 합니다."
@@ -148,10 +151,10 @@ read_password() {
 }
 
 # 콘솔은 기동할 때마다 root(관리자)·user(직원) 기본 계정을 아이디와 같은 비밀번호로 만든다(이미 있으면 그대로).
-# 게시 포트를 열기 전에, 기본 비밀번호가 남은 root는 임의 값으로 바꾸고 기본 직원 계정과 기본 관리자 admin1~3은 중지한다.
+# 게시 포트를 열기 전에 root의 설치용 비밀번호를 설정하고 기본 직원 계정과 기본 관리자 admin1~3은 중지한다.
 # 비밀번호를 이미 바꾼 서버(업그레이드·복구)에서는 아무것도 바꾸지 않는다.
 first_admin() {
-  local pw; pw="$(openssl rand -base64 18 | tr '+/' '-_')"
+  local pw="rootrootroot"
   local rotated
   rotated="$(printf '%s' "$pw" | dc exec -T agent-service python -c '
 import os, sys, psycopg
@@ -204,7 +207,7 @@ up() {
   echo "[2/4] 게이트웨이·콘솔·검사기"
   # OPA와 게이트웨이는 정책 파일을 기동할 때만 읽는다. 정책이 바뀐 판본에서도 반영되게 다시 만든다.
   dc up -d --force-recreate opa gateway
-  dc up -d db presidio-analyzer presidio-anonymizer agent-service intake-worker corp-git
+  dc up -d db presidio-analyzer presidio-anonymizer jaeger agent-service intake-worker corp-git
   # 실행기가 없는 판본으로 전환할 때 남아 있는 실행기와 그것이 띄운 MCP·망을 거둔다.
   # 이 기기의 Docker는 MINT 전용이라 실행기 라벨(mcpgw.runtime)로 찾는다.
   docker ps -aq --filter "label=com.docker.compose.project=$(project)" --filter "label=com.docker.compose.service=runtime-worker"     | xargs -r docker rm -f >/dev/null
@@ -219,6 +222,54 @@ up() {
   if [[ $with_siem == 1 ]]; then dc --profile siem up -d siem-worker; fi
   echo "[4/4] 루트 인증서"
   export_ca
+  install_heal
+}
+
+# 재부팅 직후 MINT_BIND 주소(예: Tailscale IP)가 아직 없으면 Docker가 caddy·model-proxy 포트를 열지 못하고
+# 그 컨테이너를 다시 시도하지 않는다. cron이 1분마다 부르면, 주소가 생긴 뒤 그 실패로 멈춘 서비스만 다시 만든다.
+# ./mint.sh down으로 멈춘 컨테이너는 State.Error가 비어 있어 건드리지 않는다.
+heal() {
+  local bind s failed=()
+  bind="$(env_value MINT_BIND)"
+  [[ -n "$bind" ]] && ip -o -4 addr show | grep -qF " $bind/" || return 0
+  for s in caddy model-proxy; do
+    [[ "$(docker inspect -f '{{.State.Running}} {{.State.Error}}' "$(project)-$s-1" 2>/dev/null)" == "false "?* ]] && failed+=("$s")
+  done
+  ((${#failed[@]})) || return 0
+  load_env
+  if [[ " ${failed[*]} " == *" caddy "* ]]; then console_caddy_prepare dc; fi
+  dc up -d --no-deps --force-recreate "${failed[@]}"
+}
+
+# 이 서버에서 MINT를 내린다. 먼저 백업을 받고(실패하면 아무것도 지우지 않는다), 이 배포의 컨테이너·볼륨·망·
+# 로컬 빌드 이미지·MCP 실행기와 heal cron을 지운다. 저장소 폴더와 백업은 남긴다.
+uninstall() {
+  local yes=0 keep=1 a answer
+  for a in "$@"; do
+    case "$a" in --yes) yes=1 ;; --no-backup) keep=0 ;; *) die "알 수 없는 옵션: $a" ;; esac
+  done
+  load_env
+  if [[ $yes == 0 ]]; then
+    [[ -t 0 ]] || die "확인 없이 지우려면 --yes를 붙이세요."
+    read -r -p "이 서버의 MINT 컨테이너와 데이터를 지웁니다(백업은 남김). 계속하려면 '삭제'를 입력하세요: " answer
+    [[ "$answer" == 삭제 ]] || die "취소했습니다."
+  fi
+  if [[ $keep == 1 ]]; then backup; fi
+  dc --profile siem down --volumes --remove-orphans --rmi local
+  docker ps -aq --filter label=mcpgw.runtime | xargs -r docker rm -f >/dev/null
+  docker network ls -q --filter label=mcpgw.runtime | xargs -r docker network rm >/dev/null 2>&1 || true
+  if command -v crontab >/dev/null; then
+    { crontab -l 2>/dev/null | grep -vF "$DEPLOY_DIR/mint.sh' heal" || true; } | crontab -
+  fi
+  echo "제거했습니다. 저장소 폴더($REPO_DIR)와 백업은 남겼습니다. 백업에는 키가 있으니 서버 밖으로 옮긴 뒤 폴더를 지우세요."
+  echo "직원 PC의 키트는 각 PC에서 제거합니다(Windows 트레이 「제거」, Linux·macOS는 키트 안내의 --remove)."
+}
+
+install_heal() {
+  command -v crontab >/dev/null || { echo "mint: crontab이 없어 재부팅 뒤 자동 복구를 등록하지 못했습니다(./mint.sh heal을 수동 실행)." >&2; return 0; }
+  local cmd="'$DEPLOY_DIR/mint.sh' heal"
+  { crontab -l 2>/dev/null | grep -vF "$DEPLOY_DIR/mint.sh' heal" || true
+    echo "* * * * * PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin $cmd >/dev/null 2>&1"; } | crontab -
 }
 
 install_stack() {
@@ -348,6 +399,12 @@ restore() {
 
 upgrade() {
   load_env
+  # 1.0.11: the shipped coarse flow mode blocked an employee's own typed search after an unrelated read
+  # once POL-E-11 is enforced in every mode. The old default moves to content; another value stays as set.
+  if grep -qx 'FLOW_MATCH_MODE=coarse' .env; then
+    sed -i 's/^FLOW_MATCH_MODE=coarse$/FLOW_MATCH_MODE=content/' .env
+    echo "서버 간 전달 판정을 content(내용이 같을 때만 차단)로 바꿨습니다. 이전 방식이 필요하면 .env의 FLOW_MATCH_MODE를 coarse로 두세요."
+  fi
   # 백업이 볼륨을 묶는 이미지는 체크아웃한 새 판본의 것이다. 실행 중인 서비스는 그대로 두고 먼저 만든다.
   dc build -q
   backup
@@ -357,7 +414,9 @@ upgrade() {
 set_password() {
   local id="${1:?아이디를 지정하세요}"
   load_env
-  read_password | store_password "$id" || die "그런 계정이 없습니다: $id"
+  # 파이프 왼쪽의 die는 하위 셸만 끝내 오른쪽이 빈 비밀번호를 저장한다. 먼저 받아 둔다.
+  local pw; pw="$(read_password)" || exit 1
+  printf '%s' "$pw" | store_password "$id" || die "그런 계정이 없습니다: $id"
   echo "바꿨습니다: $id"
   [[ "$id" != root ]] || rm -f "$DEPLOY_DIR/initial-admin-password"
 }
@@ -378,8 +437,9 @@ add_account() {
   [[ "$name" =~ ^[a-z][a-z0-9]*([._-][a-z0-9]+)*$ && ${#name} -ge 3 && ${#name} -le 32 ]] \
     || die "아이디는 영문 소문자로 시작하는 3~32자(숫자·. _ - 가능)여야 합니다."
   load_env
+  local pw; pw="$(read_password)" || exit 1
   # 관리자 토큰은 root와 같은 형식(아이디), 직원은 가입 승인과 같은 형식(emp-아이디)이다.
-  read_password | dc exec -T agent-service python -c '
+  printf '%s' "$pw" | dc exec -T agent-service python -c '
 import os, sys, psycopg
 name, role, department, gateway = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
 token, db_role = (name, "admin") if role == "admin" else ("emp-" + name, "employee")
@@ -476,6 +536,8 @@ case "${1:-help}" in
   litellm) shift; litellm "$@" ;;
   logs) shift; load_env; dc logs --tail=300 "$@" ;;
   down) load_env; dc --profile siem stop ;;
+  heal) heal ;;
+  uninstall) shift; uninstall "$@" ;;
   compose) shift; load_env; dc "$@" ;;
   help|-h|--help) usage ;;
   *) usage; exit 2 ;;

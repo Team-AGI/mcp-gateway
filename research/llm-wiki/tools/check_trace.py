@@ -67,7 +67,9 @@ SKIP_PREFIX = (f"{WIKI}/sources/", f"{WIKI}/threats/extracted/", f"{WIKI}/sheet/
 SKIP_FILES = {f"{WIKI}/tools/check_trace.py",  # 시험용 가짜 ID
               f"{WIKI}/trace/README.md",  # 형식 설명
               f"{WIKI}/analysis/drive-curation/workbook-review.json",  # 엑셀 셀 주소(E20 …)
-              "research/collaboration-console/test_console.py"}  # 시험용 가짜 작업 G11.01
+              "research/collaboration-console/test_console.py",  # 시험용 가짜 작업 G11.01
+              "fixtures/policy-remote-mcp/server.py",  # 시험용 가짜 문서 ID(DOC-1001 …)
+              "full_stack_lab/tests/pac13_approval_binding_check.py"}  # 같은 가짜 문서 ID
 RESERVED = f"{WIKI}/trace/reserved.md"
 KEEP_PREFIX = (f"{WIKI}/sheet/seed/",)
 # 시점 보존 문서: 당시 ID를 그대로 적었으므로 정의 없는 참조·형식 위반으로 보지 않는다
@@ -208,7 +210,8 @@ def collect_defs(read):
         entries = json.loads(text)["policy_ledger"]
         for n, line in lines(ledger):
             m = re.match(r'    "([^"]+)": \{', line)
-            if m and m[1] in entries:
+            # 게이트웨이가 팀 정책 번호(POL-E-04 …)로 직접 판정하는 항목은 시트가 정의한다.
+            if m and m[1] in entries and STRICT["RT"].fullmatch(m[1]):
                 add("RT", m[1], entries[m[1]].get("name", ""), ledger, n)
     return out
 

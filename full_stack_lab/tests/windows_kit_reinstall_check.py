@@ -28,6 +28,8 @@ class Reinstall(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.m = load("windows_reinstall", "managed-windows.py")
+        # Claude 데스크톱 앱 정책은 HKLM 레지스트리(winreg)다. 값 쓰기·지우기는 claude_desktop_policy_check가 가짜 winreg로 본다.
+        self.m.apply_desktop_policy, self.m.release_desktop_policy = mock.Mock(return_value=False), mock.Mock()
         self.status = load("windows_install_status", "windows_status.py")
         self.profile = self.root / "employee"
         self.profile.mkdir()
@@ -184,6 +186,7 @@ class Reinstall(unittest.TestCase):
         with mock.patch.object(self.m, "FILES", {"managed-mcp.json": managed, "unrelated": unrelated}), \
                 mock.patch.dict(sys.modules, {"windows_status": SimpleNamespace(publish=publish)}):
             self.m.rollback(self.args)
+        self.m.release_desktop_policy.assert_called_once_with()  # removal also lifts the desktop app policy
         self.assertFalse(managed.exists())
         self.assertTrue(unrelated.exists())
         self.assertFalse(self.folder.exists())

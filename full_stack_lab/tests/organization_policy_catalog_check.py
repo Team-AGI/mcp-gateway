@@ -30,13 +30,14 @@ class CatalogTests(unittest.TestCase):
             self.assertNotIn("applied", policy)
             self.assertNotIn("note", policy)
         # Only rules the running gateway evaluates count as enforcement, and written policy/pac rules are not enforcement
-        # while OPA does not load them. The development review's status and limitation stay out of the console data.
+        # while OPA does not load them. The development review's status stays out of the console data.
         ledger = set(json.loads((ROOT / "full_stack_lab/opa/policy_ledger.json").read_text(encoding="utf-8"))["policy_ledger"])
         loaded = any("data.mcp.pol" in f.read_text(encoding="utf-8") for f in (ROOT / "full_stack_lab/opa").glob("*.rego"))
         self.assertEqual(actual["summary"]["pac_runtime_loaded"], loaded)
         for policy in actual["policies"]:
             self.assertNotIn("status", policy)
-            self.assertNotIn("limitation", policy)
+            # e2e77e0/c8972de: the console shows a stated limitation of what is implemented, so one may be present.
+            self.assertIsInstance(policy.get("limitation", ""), str)
             self.assertLessEqual(set(policy["runtime_rule_ids"]), ledger)
             self.assertEqual(policy["rule_runtime"], loaded and policy["has_rule"])
 

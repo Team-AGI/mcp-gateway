@@ -164,29 +164,35 @@ class ConsentTest(unittest.TestCase):
     item = {**BASE, "action": "r", "inputs": None, "mask": False, "grade": "public", "accepts_from": [], "consent": True}
 
     def run_missing(self, rows, grade="nonimportant"):
-        fetch, execute = AsyncMock(return_value=rows), AsyncMock(return_value=1)
+        async def answer(query, params):
+            # POL-R-21: the UPDATE ... RETURNING that revokes a consent given for another server finds none here.
+            return [] if "RETURNING" in query else rows
+        fetch, execute = AsyncMock(side_effect=answer), AsyncMock(return_value=1)
         with patch.object(consent.db, "fetch_all", fetch), patch.object(consent.db, "execute", execute):
-            return asyncio.run(consent.missing("emp", "markitdown", "convert", grade, self.item)), execute
+            reason = asyncio.run(consent.missing("emp", "markitdown", "convert", grade, self.item))
+        # The server-hash backfill UPDATE also runs; what these checks are about is the consent request (INSERT).
+        asked = [c for c in execute.await_args_list if c.args[0].lstrip().startswith("INSERT INTO user_consents")]
+        return reason, asked
 
     def test_a_higher_grant_covers_a_lower_grade(self):
-        reason, execute = self.run_missing([{"grade": "important", "status": "GRANTED"}])
+        reason, asked = self.run_missing([{"grade": "important", "status": "GRANTED"}])
         self.assertIsNone(reason)
-        execute.assert_not_awaited()
+        self.assertEqual(asked, [])
 
     def test_no_consent_leaves_a_request_and_blocks(self):
-        reason, execute = self.run_missing([{"grade": "public", "status": "GRANTED"}])
+        reason, asked = self.run_missing([{"grade": "public", "status": "GRANTED"}])
         self.assertIn("동의", reason)
-        execute.assert_awaited_once()
-        self.assertEqual(execute.await_args.args[1][3], "nonimportant")
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(asked[0].args[1][3], "nonimportant")
 
     def test_a_refusal_is_not_asked_again(self):
-        reason, execute = self.run_missing([{"grade": "nonimportant", "status": "DENIED"}])
+        reason, asked = self.run_missing([{"grade": "nonimportant", "status": "DENIED"}])
         self.assertIn("동의하지 않았", reason)
-        execute.assert_not_awaited()
+        self.assertEqual(asked, [])
 
     def test_unknown_grade_is_asked_as_important(self):
-        _, execute = self.run_missing([], grade="unknown")
-        self.assertEqual(execute.await_args.args[1][3], "important")
+        _, asked = self.run_missing([], grade="unknown")
+        self.assertEqual(asked[0].args[1][3], "important")
 
 
 if __name__ == "__main__":

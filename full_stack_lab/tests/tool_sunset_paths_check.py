@@ -237,7 +237,8 @@ class ToolSunsetIntegrationCheck(unittest.TestCase):
                 patch.object(core.registry, "allowed_principals", return_value=["employee"]),
                 patch.object(endpoint_plane, "managed_failure", AsyncMock(return_value=None)),
                 patch.object(core.tool_sunset, "check", AsyncMock(side_effect=sunset_status)),
-                patch.object(core, "_reserve_call", AsyncMock(return_value={})),
+                patch.object(core, "_reserve_call", AsyncMock(return_value={
+                    "duplicate_in_flight": False, "duplicate_unsettled": False})),
                 patch.object(core, "_sequence_flags", AsyncMock(return_value=[])),
                 patch.object(core, "_flow_sources", AsyncMock(return_value=[])),
                 patch.object(core, "_contract", AsyncMock(return_value={})),
@@ -250,6 +251,7 @@ class ToolSunsetIntegrationCheck(unittest.TestCase):
                 patch.object(core, "enforcement_mode", AsyncMock(return_value="enforce")),
                 patch.object(core.classify, "apply_restrictions", return_value=({}, [])),
                 patch.object(core.db, "execute", AsyncMock(return_value=1)),
+                patch.object(core.db, "fetch_all", AsyncMock(return_value=[])),  # _open_grant: no standing approval
                 patch.object(core, "_call_upstream", AsyncMock(return_value={"content": []})),
                 patch.object(core, "_inspected_result", AsyncMock(return_value=({"content": []}, []))),
                 patch.object(core, "_validate_output"),
@@ -285,6 +287,7 @@ class ToolSunsetIntegrationCheck(unittest.TestCase):
              patch.object(core.registry, "server", return_value={"ok": True}), \
              patch.object(core.registry, "allowed_principals", return_value=["employee"]), \
              patch.object(endpoint_plane, "managed_failure", AsyncMock(return_value=None)), \
+             patch.object(core, "enforcement_mode", AsyncMock(return_value="enforce")), \
              patch.object(core.tool_sunset, "check", AsyncMock(return_value=sunset_state)), \
              patch.object(core, "_decision_payload", AsyncMock(side_effect=return_event)):
             result = asyncio.run(core.execute_call({"server_id": "srv", "tool": "old", "user_token": "employee"}))

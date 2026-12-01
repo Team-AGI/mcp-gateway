@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
 APP = Path(__file__).resolve().parents[1] / "gateway" / "app"
 PERSON = {"token": "employee", "role": "employee"}
@@ -48,9 +49,18 @@ class Database:
 
     async def fetch_all(self, sql, args):
         self.queries.append((sql, args))
+        if sql.lstrip().startswith("UPDATE user_consents SET status='REVOKED'"):
+            # POL-R-21: 다른 제공자·주소에 준 동의는 이 서버의 동의가 아니다.
+            user, server, tool, server_hash = args
+            moved = [r for r in self.rows if (r["user_token"], r["server_id"], r["tool_name"]) == (user, server, tool)
+                     and r["status"] in {"GRANTED", "PENDING"} and r.get("server_hash") is not None
+                     and r["server_hash"] != server_hash]
+            for row in moved:
+                row.update(status="REVOKED", live=False)
+            return [{"id": r["id"]} for r in moved]
         if "SELECT grade, status" in sql:
             return [deepcopy(r) for r in self.rows if
-                    (r["user_token"], r["server_id"], r["tool_name"], r["terms_hash"]) == tuple(args)
+                    (r["user_token"], r["server_id"], r["tool_name"], r["terms_hash"], r.get("server_hash")) == tuple(args)
                     and (r["status"] != "GRANTED" or r["live"])]
         if "FROM user_consents WHERE user_token" in sql:
             return [deepcopy(r) for r in self.rows if r["user_token"] == args[0]]
@@ -59,16 +69,22 @@ class Database:
     async def execute(self, sql, args):
         self.queries.append((sql, args))
         await asyncio.sleep(0)
+        if sql.lstrip().startswith("UPDATE user_consents SET server_hash"):
+            server_hash, server_terms, user, server, tool = args
+            for row in self.rows:
+                if (row["user_token"], row["server_id"], row["tool_name"]) == (user, server, tool) and row.get("server_hash") is None:
+                    row.update(server_hash=server_hash, server_terms=server_terms)
+            return SimpleNamespace(rowcount=0)
         if "INSERT INTO user_consents" in sql:
-            user, server, tool, grade, terms, purpose, scope = args[:7]
+            user, server, tool, grade, terms, purpose, scope, server_terms, server_hash = args[:9]
             if tool == self.fail_insert:
                 raise RuntimeError("synthetic DB failure")
             assert "WHERE NOT EXISTS" in sql and "grade=ANY(%s)" in sql
             assert "user_consents.status='REVOKED'" in sql and "expires_at <= now()" in sql
-            assert tuple(args[7:11]) == (user, server, tool, terms)
-            covering = [r for r in self.rows if (r["user_token"], r["server_id"], r["tool_name"], r["terms_hash"])
-                        == (user, server, tool, terms) and r["grade"] in args[11]
-                        and r["status"] == "GRANTED" and r["live"]]
+            assert tuple(args[9:14]) == (user, server, tool, terms, server_hash)
+            covering = [r for r in self.rows if (r["user_token"], r["server_id"], r["tool_name"], r["terms_hash"],
+                                                 r.get("server_hash")) == (user, server, tool, terms, server_hash)
+                        and r["grade"] in args[14] and r["status"] == "GRANTED" and r["live"]]
             if covering:
                 return SimpleNamespace(rowcount=0)
             key = (user, server, tool, grade, terms)
@@ -76,11 +92,12 @@ class Database:
                        ("user_token", "server_id", "tool_name", "grade", "terms_hash")) == key), None)
             if row:
                 if row["status"] == "REVOKED" or row["status"] == "GRANTED" and not row["live"]:
-                    row.update(status="PENDING", live=False)
+                    row.update(status="PENDING", live=False, server_terms=server_terms, server_hash=server_hash)
             else:
                 self.rows.append(dict(id=len(self.rows) + 1, user_token=user, server_id=server,
                                       tool_name=tool, grade=grade, terms_hash=terms, purpose=purpose,
-                                      terms=scope, status="PENDING", live=False))
+                                      terms=scope, server_terms=server_terms, server_hash=server_hash,
+                                      status="PENDING", live=False))
             return SimpleNamespace(rowcount=1)
         if sql.lstrip().startswith("SELECT id"):
             server, user, ids, states = args
@@ -116,7 +133,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             permits=lambda allowed, token: allowed is None or "*" in allowed or token in allowed, ALL_PRINCIPALS="*", allowed_principals=lambda server: self.allowed,
             reviewed_tools=lambda server: set(self.spec["tools"]) - self.unreviewed)
         self.consent = definitions(APP / "consent.py", {
-            "os": os, "db": self.db, "registry": self.registry,
+            "os": os, "urlsplit": urlsplit, "db": self.db, "registry": self.registry,
             "pac": SimpleNamespace(visible=lambda person, server, tool, action: tool not in self.hidden),
             "review": SimpleNamespace(scope_terms=lambda item: {k: v for k, v in item.items()
                                         if k not in {"reviewed_by", "reviewed_at"}}, record_event=self.db.record_event),

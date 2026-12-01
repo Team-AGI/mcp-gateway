@@ -45,7 +45,27 @@ def rule_sources():
                 annotated.update(re.findall(r"POL-[A-Z]-\d{2}", m.group(1)))
             for a, b in DECISION_LINE.findall(line):
                 decisions[a or b].append(f"{path.name}:{i}")
+        # 표 방식 판정: lib.finding(input.policy_id, …)이 reasons 표의 정책 ID를 그대로 낸다(evidence.rego).
+        text = path.read_text(encoding="utf-8")
+        if "lib.finding(input.policy_id" in text:
+            for i, pol in table_keys(text, "reasons")[0]:
+                decisions[pol].append(f"{path.name}:{i}")
     return decisions, annotated
+
+
+def table_keys(text, name):
+    """`name := {` 표의 최상위 정책 ID 키 [(행 번호, 정책 ID)]와 표가 닫히는 행 번호."""
+    out, inside, i = [], False, 0
+    for i, line in enumerate(text.splitlines(), 1):
+        if re.match(rf"{name}\s*:=\s*\{{\s*$", line):
+            inside = True
+        elif inside and line.startswith("}"):
+            break
+        elif inside:
+            m = re.match(r'\t"(POL-[A-Z]-\d{2})"\s*:', line)
+            if m:
+                out.append((i, m.group(1)))
+    return out, i
 
 
 def test_counts():
@@ -56,6 +76,15 @@ def test_counts():
             counts[f"POL-{m.group(1).upper()}-{m.group(2)}"][m.group(3)] += 1
         for m in re.finditer(r"^test_adv_pol_([a-z])_(\d{2})_\w+", text, re.M):
             counts[f"POL-{m.group(1).upper()}-{m.group(2)}"]["adv"] += 1
+        # 표 방식 시험: cases의 정책마다 valid는 통과 시험(test_valid_observations), valid+change는 차단 시험(test_violations).
+        if re.search(r"^test_valid_observations\[id\]", text, re.M) and re.search(r"^test_violations\[id\]", text, re.M):
+            keys, close = table_keys(text, "cases")
+            lines = text.splitlines()
+            for n, (i, pol) in enumerate(keys):
+                end = keys[n + 1][0] if n + 1 < len(keys) else close
+                body = " ".join(lines[i - 1:end - 1])
+                counts[pol]["pass"] += '"valid":' in body
+                counts[pol]["block"] += '"change":' in body
     return counts
 
 

@@ -105,7 +105,7 @@ class Database:
         self.history.append(("sql", query))
         if query.startswith("SELECT user_token"):
             return cursor({"user_token": "employee", "fingerprint": "fp"})
-        if "SELECT 1 FROM dispatch_intents" in query:
+        if "END AS reason" in query and "FROM dispatch_intents" in query:
             return cursor()
         if "pg_advisory_xact_lock" in query:
             await self.gate("advisory")
@@ -140,9 +140,9 @@ class Database:
             # Freeze the statement snapshot, then offer a writer the original race window.
             active = self.status == "active"
             await self.gate("insert")
-            if not active or params[2] is not None and (not self.granted or not self.unexpired):
+            if not active or params[3] is not None and (not self.granted or not self.unexpired):
                 return cursor(count=0)
-            tx.intents.append(params[1])
+            tx.intents.append(params[2])
         elif query.startswith("UPDATE principals"):
             await self.lock("principal")
             tx.change = ("status", "disabled")
@@ -174,8 +174,8 @@ class Checks(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.db = Database()
         self.consent = production("consent.py", {"for_dispatch", "_rank", "RANK"},
-                                  {"terms_hash": lambda terms: digest(terms)})
-        self.dispatch = production("dispatch.py", {"record", "_Refused", "CATALOG_OK", "_INSERT", "REPLAY"},
+                                  {"terms_hash": lambda terms: digest(terms), "server_hash": lambda server_id: "server-terms"})
+        self.dispatch = production("dispatch.py", {"record", "_Refused", "CATALOG_OK", "_INSERT", "UNSETTLED", "_DUPLICATE"},
             {"db": self.db, "consent": self.consent, "high_impact": SimpleNamespace(),
              "Jsonb": lambda v: v, "canonical_hash": digest, "IDEMPOTENCY_TTL_SECONDS": 86400})
         self.client = SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(is_error=False, structured_content=None)))
@@ -195,7 +195,8 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         self.ns = {"__package__": "dispatch_recheck_unit", "asyncio": asyncio, "db": db, "dispatch": self.dispatch,
             "output_contract": production("output_contract.py", {"approved_hash", "matches"},
                                           {"canonical_hash": digest, "NO_OUTPUT_SCHEMA_HASH": digest(None)}),
-            "classify": SimpleNamespace(Classification=classification, classify=lambda *args: SimpleNamespace()), "flow_fingerprint": ff,
+            "classify": SimpleNamespace(Classification=classification, classify=lambda *args: SimpleNamespace(),
+                                    dlp_scan=lambda *values: [], credential_labels=lambda labels: []), "flow_fingerprint": ff,
             "FLOW_MATCH_MODE": "coarse", "CHAIN_WINDOW_MINUTES": 10,
             "datetime": datetime, "UTC": UTC, "canonical_hash": digest, "upstream": upstream,
             "registry": SimpleNamespace(server=lambda s: {"endpoint": "http://unit.invalid"},
@@ -204,7 +205,8 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             "poisoning": SimpleNamespace(findings=lambda t: []), "_ledger_cache": {}, "GATEWAY_ENVIRONMENT": "prod",
             "_Laps": lambda: SimpleNamespace(lap=lambda name: None), "_guarded_result": lambda payload, *args: payload,
             "_contract": AsyncMock(return_value={}), "pac": SimpleNamespace(build=AsyncMock(return_value={})),
-            "_policy": AsyncMock(return_value={"decision": "Allow", "policy_id": "P-AUTHZ-ALLOW-001"})}
+            "_policy": AsyncMock(return_value={"decision": "Allow", "policy_id": "P-AUTHZ-ALLOW-001"}),
+            "baseline": SimpleNamespace(version_change=lambda *args: None)}
         self.core = production("core.py", {"_flow_sources", "_dispatch_flow_recheck", "_call_upstream", "DispatchRejected", "local_verdict"}, self.ns)
         self.policy = {"tool": {"name": "send", "base_action": "w", "action": "w", "provider_hosted": False},
                        "request": {"flow_sources": []}, "context": {}}
@@ -400,6 +402,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             "tool_sunset": SimpleNamespace(invalidate=lambda *_: None),
             "outcome_axes": lambda e: {}, "secret_scan": SimpleNamespace(redact_error=AsyncMock(return_value=None)),
             "GATEWAY_ENVIRONMENT": "prod", "_audit_payload": lambda v: v, "response_disposition": lambda e: "released",
+            "audit_minimize": SimpleNamespace(record=lambda row, arguments: row, error_summary=lambda e: None),
             "hashlib": hashlib, "_audit_fingerprint": lambda r: "fp", "datetime": datetime, "UTC": UTC,
             "Jsonb": lambda v: v, "CHAIN_VERSION": 1, "GENESIS": "genesis"})
         event = {"request_id": "read", "trace_id": "trace", "user_token": "employee", "role": "employee",
@@ -428,8 +431,9 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                                 ("important", ["important"]), ("unknown", ["important"])):
             await self.consent.for_dispatch(connection, "employee", "destination", "send", grade, TERMS)
             query, params = connection.execute.await_args.args
-            self.assertEqual(params, ("employee", "destination", "send", digest(TERMS), covering))
+            self.assertEqual(params, ("employee", "destination", "send", digest(TERMS), "server-terms", covering))
             self.assertIn("terms_hash=%s", query)
+            self.assertIn("server_hash=%s", query)  # POL-R-21: a grant for another provider or address is not used
             self.assertIn("FOR SHARE", query)
             self.assertIn("expires_at > clock_timestamp()", query)
 

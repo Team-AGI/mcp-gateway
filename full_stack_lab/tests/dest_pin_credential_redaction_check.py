@@ -26,6 +26,8 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 
+from app import audit_minimize
+
 LAB = Path(__file__).resolve().parent.parent
 APP = LAB / "gateway" / "app"
 _outcome_spec = importlib.util.spec_from_file_location("outcomes_under_test", APP / "outcomes.py")
@@ -97,7 +99,7 @@ class DestinationPin(unittest.IsolatedAsyncioTestCase):
                     with patch.object(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=rows)):
                         with self.assertRaises(destination.DestinationBlocked) as caught:
                             await backend.connect_tcp("vendor.example", 443, timeout=1)
-                    self.assertEqual(caught.exception.policy_id, "MCP-EGRESS-001")
+                    self.assertEqual(caught.exception.policy_id, "POL-E-07")
                     network.connect_tcp.assert_not_awaited()
 
     async def test_public_then_loopback_rebind_never_reaches_connector(self):
@@ -174,7 +176,7 @@ class DestinationPin(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(internal)
                     with self.assertRaises(destination.DestinationBlocked) as caught:
                         await backend.connect_tcp(*target)
-                    self.assertEqual(caught.exception.policy_id, "MCP-EGRESS-001")
+                    self.assertEqual(caught.exception.policy_id, "POL-E-07")
                     connector.assert_not_awaited()
                 else:
                     self.assertTrue(internal)
@@ -225,7 +227,7 @@ class DestinationPin(unittest.IsolatedAsyncioTestCase):
         error = RuntimeError("transport failed")
         error.__cause__ = destination.DestinationBlocked("blocked")
         result = module._upstream_failure(error, {})
-        self.assertEqual((result["decision"], result["policy_id"]), ("Block", "MCP-EGRESS-001"))
+        self.assertEqual((result["decision"], result["policy_id"]), ("Block", "POL-E-07"))
         self.assertFalse(result["upstream_executed"])
         self.assertFalse(result["upstream_attempted"])
 
@@ -285,7 +287,7 @@ class CredentialRedaction(unittest.IsolatedAsyncioTestCase):
                "datetime": datetime, "UTC": timezone.utc, "hashlib": hashlib, "GENESIS": "0" * 64,
                "CHAIN_VERSION": 1, "GATEWAY_ENVIRONMENT": "test", "_audit_fingerprint": fingerprint,
                "response_disposition": lambda e: "not_executed", "_audit_payload": lambda v: v,
-               "_release_call": AsyncMock(), "time": SimpleNamespace(perf_counter=lambda: 1)}
+               "_release_call": AsyncMock(), "time": SimpleNamespace(perf_counter=lambda: 1), "audit_minimize": audit_minimize}
         module = selected(APP / "core.py", ["_record_decision", "_storable", "_decision_payload", "AUTO_SUSPEND_POLICIES"], env)
         rendered = selected(APP / "mcp_facade.py", ["_render"],
                             {"types": SimpleNamespace(TextContent=lambda **kw: SimpleNamespace(**kw),
@@ -303,8 +305,9 @@ class CredentialRedaction(unittest.IsolatedAsyncioTestCase):
                      "error": str(ValueError("upstream failed " + token))}
             result = await module._decision_payload(event, SimpleNamespace(view=lambda: {}, started=0))
             self.assertEqual(result["error"], "[REDACTED]")
-            self.assertEqual(fingerprint.call_args.args[0]["error"], "[REDACTED]")
-            self.assertEqual(connection.execute.call_args_list[1].args[1][15], "[REDACTED]")
+            # POL-E-28(#24): 원장에는 가린 원문도 남기지 않고 고정 분류 이름만 남긴다. 해시도 그 값으로 만든다.
+            self.assertEqual(fingerprint.call_args.args[0]["error"], "하위 연결 또는 응답 오류")
+            self.assertEqual(connection.execute.call_args_list[1].args[1][15], "하위 연결 또는 응답 오류")
             self.assertNotIn(token, repr(connection.execute.call_args_list))
             self.assertNotIn(token, rendered._render(result).content[0].text)
 
@@ -343,7 +346,7 @@ class ManagedKitCredentials(unittest.IsolatedAsyncioTestCase):
         package.pac = SimpleNamespace(servers_for=lambda owner: ["git"], harness_guidance=lambda owner, servers: "")
         package.connectors = SimpleNamespace(managed_controls=AsyncMock(return_value={"claude_tools_denied": [], "claude_chrome": True, "claude_connectors": True, "claude_servers_denied": [], "codex_features_off": [], "codex_apps": True, "codex_apps_disabled": []}))
         package.registry = SimpleNamespace(server=lambda server: {})
-        module = selected(APP / "endpoint_plane.py", ["managed_policy", "managed_platform", "runs_on", "json_document", "installed_hash"],
+        module = selected(APP / "endpoint_plane.py", ["managed_policy", "managed_platform", "runs_on", "json_document", "installed_hash", "blocked_tools"],
                           {"__package__": "policy_under_test", "os": os, "urlsplit": urlsplit,
                            "ipaddress": __import__("ipaddress"), "hashlib": hashlib,
                            "HEARTBEAT_INTERVAL": 60, "HEARTBEAT_SECONDS": 180,
@@ -379,6 +382,7 @@ class ManagedKitCredentials(unittest.IsolatedAsyncioTestCase):
                                        "checked_codex_text": lambda p: p.read_text(encoding="utf-8") if p.exists() else "",
                                        "STATE": folder / "state",
                                        "with_codex_block": lambda current, block: current + block,
+                                       "apply_desktop_policy": lambda: False,  # HKLM 레지스트리: claude_desktop_policy_check
                                        "write_file": lambda p, text: p.write_text(text, encoding="utf-8")})
                     writer.apply_policy({}, policy)
                 self.assertTrue(list(folder.iterdir()))
