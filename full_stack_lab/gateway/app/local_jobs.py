@@ -69,6 +69,12 @@ class LocalExecutionError(RuntimeError):
     """Only a persisted, inspected device diagnostic may cross the public error boundary."""
 
 
+# The Windows statuses a local server most often ends with, in words a person can act on.
+WINDOWS_STATUS={0xC0000022:' (접근 거부: 격리 실행 환경이 실행 파일이나 폴더를 읽지 못했습니다)',
+                0xC0000135:' (필요한 DLL을 찾지 못했습니다)', 0xC0000142:' (프로그램 초기화에 실패했습니다)',
+                0xC0000005:' (메모리 접근 위반)', 0xC000013A:' (중지 요청으로 종료됨)', 0xC0000409:' (프로그램이 스스로 중단했습니다)'}
+
+
 async def failure_message(error, diagnostics=None):
     from . import poisoning, secret_scan
     if diagnostics is None:
@@ -77,11 +83,15 @@ async def failure_message(error, diagnostics=None):
               'exited':'로컬 MCP가 종료되었습니다',
               'timeout':'로컬 MCP 준비 또는 실행 기한이 지났습니다',
               'failed':'로컬 MCP 실행을 완료하지 못했습니다',
-              'contract':'엔드포인트의 도구 계약이 승인값과 달라 실행하지 않았습니다'}
+              'contract':'엔드포인트의 도구 계약이 승인값과 달라 실행하지 않았습니다',
+              'isolation':'격리 실행 환경을 준비하지 못해 로컬 MCP를 시작하지 않았습니다. 관리자에게 알려 주세요'}
     message=messages.get(diagnostics.get('kind'),messages['failed'])
     code=diagnostics.get('exit_code')
     if type(code) is int and 0<=code<=255:
         message+=f' · 종료 코드 {code}'
+    elif type(code) is int and code>255:
+        # A Windows process that the system stopped reports an NTSTATUS value (QA-SA-018).
+        message+=f' · 종료 코드 {code:#010x}'+WINDOWS_STATUS.get(code & 0xFFFFFFFF,'')
     async def inspected(text):
         text=''.join(c for c in text if c in '\n\t' or ord(c)>=32 and ord(c)!=127)
         # Diagnostics also reach MCP callers; keep the existing output inspection boundary.
@@ -794,6 +804,12 @@ async def prepare_token_revocation(connection, tokens):
 
 
 async def recoverable(device):
+    # 받아 가고 시작하지 못한 채 임대가 끝난 작업은 더는 시작 허가를 받을 수 없다(시작은 lease_until>now만 받는다).
+    # 실행된 것이 없으니 여기서 정지로 닫는다. PC에 넘기면 신원 파일이 없어 복구가 영원히 실패하고 새 작업도 못 받는다.
+    await db.execute("""UPDATE local_jobs SET stopped_at=clock_timestamp(), state='expired', stop_requested=true,
+        finished_at=COALESCE(finished_at, clock_timestamp())
+        WHERE device_id=%s AND claimed_at IS NOT NULL AND started_at IS NULL AND stopped_at IS NULL
+          AND lease_until<=clock_timestamp()""", (device['endpoint_id'],))
     return await db.fetch_all("""SELECT id, (manifest ? 'source') AS process FROM local_jobs WHERE device_id=%s AND claimed_at IS NOT NULL
         AND stopped_at IS NULL AND (started_at IS NOT NULL OR lease_until<=clock_timestamp()) ORDER BY created_at LIMIT 16""",
         (device['endpoint_id'],))

@@ -220,12 +220,12 @@ def run_pg(path: Path) -> dict:
                 if path.stem != "endpoint_evidence_pg_check":
                     with psycopg.connect(target, autocommit=True, connect_timeout=10) as connection:
                         for name in ("init.sql", "seed-lab.sql"):
-                            connection.execute((TESTS.parent / "db" / name).read_text(encoding="utf-8"))
+                            connection.execute(next(f for f in (TESTS.parent / "db" / name, TESTS / name) if f.exists()).read_text(encoding="utf-8"))
                 with tempfile.TemporaryDirectory(prefix="mint-pg-") as folder:
                     env = child_env()
                     env.update(DATABASE_URL=target, EVIDENCE_LAB="isolated", OTEL_SDK_DISABLED="true",
                                IDP_ISSUER="https://gateway.lab.test", ENDPOINT_GATEWAY_IPS="127.0.0.1",
-                               REGISTRY_DIR=str(TESTS.parent / "registry"), REGISTRY_RUNTIME_DIR=folder,
+                               REGISTRY_DIR=str(TESTS / "registry-lab"), REGISTRY_RUNTIME_DIR=folder,
                                REPORT_DIR=folder)
                     entry = run_one(path, env)
             finally:

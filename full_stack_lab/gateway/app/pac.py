@@ -11,11 +11,12 @@ import posixpath
 import re
 import time
 from datetime import datetime
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 from psycopg.types.json import Jsonb
 
-from . import db, registry, residency
+from . import audit_minimize, db, registry, residency
 from .agent_contract import AUDIENCE, ISSUER
 from .contract import canonical_hash
 
@@ -39,6 +40,21 @@ def delegation(payload: dict) -> dict:
     reported = "client_info" if harness.get("name") else "user_agent" if harness.get("user_agent") else "none"
     return {"asserted": bool(sources), "sources": sources, "verified": False, "actor_verified": False,
             "agent_identity": {"source": reported, "verified": False}}
+
+
+async def unconfirmed_write(user_token: str, server: str, tool: str, arguments: dict):
+    """An earlier send of the same write whose effect was never confirmed either way.
+
+    The ledger keeps a keyed digest instead of the arguments (POL-E-28); rows written before that
+    still match on the stored arguments.
+    """
+    return await db.fetch_one(
+        """SELECT 1 FROM decisions WHERE user_token=%s AND server_id=%s AND tool_name=%s
+           AND upstream_attempted AND NOT upstream_executed AND action IN ('w','x')
+           AND (request_payload->>'arguments_digest'=%s OR request_payload->'arguments'=%s)
+           AND NOT EXISTS (SELECT 1 FROM dispatch_intents i WHERE i.decision_id = decisions.id
+                            AND i.state IN ('confirmed_executed','confirmed_not_executed')) LIMIT 1""",
+        (user_token, server, tool, audit_minimize.arguments_digest(arguments), Jsonb(arguments)))
 
 
 def ns(value) -> int:
@@ -72,7 +88,8 @@ def scope(principal: dict, server: str, tool: str, action: str, resources: list,
     envelope = spec.get("allowed_principals")
     if envelope is not None:
         terms = (spec.get("tool_reviews") or {}).get(tool) or {}
-        allowed = registry.permits(envelope, principal["token"]) and tool in spec.get("tools", {})
+        allowed = (registry.permits(envelope, principal["token"]) and tool in spec.get("tools", {})
+                   and tool not in (spec.get("blocked_tools") or []))
         # A remote review approves the explicitly selected feature and declared
         # data class. An argument-induced escalation is outside that approval.
         allowed = allowed and action == spec.get("tools", {}).get(tool)
@@ -214,7 +231,7 @@ def digest(document: dict) -> str:
     r, f = document["request"], document["facts"]
     binding = {key: r[key] for key in ("server_id", "feature_type", "feature_id", "action", "arguments",
                                       "targets", "data", "transfer", "environment", "automated", "on_behalf_of", "high_risk")}
-    binding.update(request_id=r.get("approval_nonce", r["id"]), **{key: f["identity"][key] for key in ("user_id", "agent_id", "session_id")},
+    binding.update(request_id=r.get("approval_nonce", r["id"]), **{key: f["identity"][key] for key in ("user_id", "agent_id")},
                    endpoint_id=f["connection"]["endpoint_id"], final_target_id=f["connection"]["final_target_id"],
                    final_destination_id=r["transfer"]["destination_id"] if r["transfer"]["enabled"] else "",
                    baseline=f["approval"]["baseline"])
@@ -261,11 +278,16 @@ def transfer_binding(spec: dict, feature: str, destinations: list[str]) -> tuple
         return True, []
     destination = destinations[0] if len(destinations) == 1 else ""
     terms = (spec.get("tool_reviews") or {}).get(feature) or {}
-    covered = bool(destination) and any(destination == h or (h.startswith("*.") and destination.endswith(h[1:]))
-                                        for h in terms.get("destinations") or [])
+    # 기본 통과로 승인한 도구(목적지를 적지 않음)는 어느 목적지든 받는다. 보낼 수 있는 데이터 등급 제한은 그대로다.
+    open_scope = bool(terms.get("open_addresses")) and not terms.get("destinations")
+    covered = bool(destination) and (open_scope or any(destination == h or (h.startswith("*.") and destination.endswith(h[1:]))
+                                                       for h in terms.get("destinations") or []))
     pairs = [{"destination_id": destination, "grade": grade, "purpose": terms.get("purpose", "")}
              for grade in GRADES_UP_TO.get(terms.get("grade"), [])] if covered else []
-    return False, pairs
+    # 원격 서버가 자기 호스트의 주소를 받는 경우(예: 문서 서버의 문서 URL)는 게이트웨이가 직접 연결하는 그 서버라 확인된 목적지다.
+    own_host = spec.get("deployment") == "provider" and destination == (urlsplit(spec.get("endpoint") or "").hostname or "").lower()
+    # 최종 접속 증명은 목적지를 지정해 승인한 도구에만 요구한다. 기본 통과 도구는 등급 제한과 사후 차단으로 다룬다.
+    return covered and (open_scope or own_host), pairs
 
 
 async def build(payload: dict, principal: dict, cls, tool: dict | None, contract: dict,
@@ -357,13 +379,7 @@ async def build(payload: dict, principal: dict, cls, tool: dict | None, contract
                "data": {"asset_id": cls.primary.id, "grade": cls.data_class},
                "transfer": {"enabled": transfer, "destination_id": destination}, "high_risk": high_risk,
                "automated": True, "on_behalf_of": delegated["asserted"]}
-    unresolved = await db.fetch_one(
-        """SELECT 1 FROM decisions WHERE user_token=%s AND server_id=%s AND tool_name=%s
-           AND upstream_attempted AND NOT upstream_executed AND action IN ('w','x')
-           AND request_payload->'arguments'=%s
-           AND NOT EXISTS (SELECT 1 FROM dispatch_intents i WHERE i.decision_id = decisions.id
-                            AND i.state IN ('confirmed_executed','confirmed_not_executed')) LIMIT 1""",
-        (principal["token"], server, feature, Jsonb(arguments)))
+    unresolved = await unconfirmed_write(principal["token"], server, feature, arguments)
     facts = {"trusted": True, "now_ns": now, "approval": a, "approval_workflow_available": True,
              "residency": location_facts,
              "classification": {"verified": tool is not None, "high_risk": high_risk, "transfer_required": transfer,

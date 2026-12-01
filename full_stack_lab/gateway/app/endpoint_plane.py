@@ -34,7 +34,8 @@ from urllib.parse import urlsplit
 
 from psycopg.types.json import Jsonb
 
-from . import db, server_egress
+from . import db, intake_proposal, review, server_egress
+from .destination import registration_endpoint
 from .event_correlation import correlation_result
 
 AGENT_PROTOCOL = "1"
@@ -688,8 +689,9 @@ async def self_summary(device: dict, limit: int = 50) -> dict:
     calls = sorted([*calls, *(d for d in ledger if d["decision_id"] not in shown)],
                    key=lambda c: c["called_at"], reverse=True)[:max(1, min(limit, 200))]
     requests = await db.fetch_all(
-        """SELECT server_label AS name, status, created_at FROM endpoint_mcp_requests WHERE endpoint_id=ANY(%s)
-            ORDER BY created_at DESC LIMIT 10""", (lineage,))
+        """SELECT r.server_label AS name, COALESCE(i.status,r.status) AS status, r.created_at
+           FROM endpoint_mcp_requests r LEFT JOIN mcp_intake_requests i ON i.id=r.intake_id
+           WHERE r.endpoint_id=ANY(%s) ORDER BY r.created_at DESC LIMIT 10""", (lineage,))
     # What the console's 「내 신청」 shows: applications in the employee's name, including those an administrator wrote
     # up from this PC's requests.
     applications = await db.fetch_all(
@@ -711,16 +713,88 @@ async def self_summary(device: dict, limit: int = 50) -> dict:
 
 
 async def self_request(device: dict, server_label: str, source_url: str, purpose: str) -> dict:
-    existing = await db.fetch_one(
-        "SELECT id FROM endpoint_mcp_requests WHERE endpoint_id=%s AND server_label=%s AND status='OPEN'",
-        (device["endpoint_id"], server_label))
-    if existing:
-        return {"id": str(existing["id"]), "status": "OPEN", "duplicate": True}
-    row = await db.fetch_one(
-        """INSERT INTO endpoint_mcp_requests(id,endpoint_id,owner_token,server_label,source_url,purpose)
-           VALUES (%s,%s,%s,%s,%s,%s) RETURNING id, status""",
-        (str(uuid.uuid4()), device["endpoint_id"], device.get("owner_token"), server_label, source_url, purpose))
-    return {"id": str(row["id"]), "status": row["status"], "duplicate": False}
+    owner, endpoint_id = device.get("owner_token"), device["endpoint_id"]
+    try:
+        repository = intake_proposal.github_repository_url(source_url)
+        path = intake_proposal.github_repository_path(source_url)
+    except ValueError:
+        repository, path = "", ""
+    # GitHub 저장소가 아닌 https 주소는 원격 MCP 신청이다. PC 요청이 곧 신청이라 관리자가 다시 적지 않는다.
+    endpoint = ""
+    if not repository and source_url:
+        try:
+            endpoint = registration_endpoint(source_url)
+        except ValueError:
+            endpoint = ""
+    target = repository or endpoint
+    request_id = uuid.uuid4()
+    async with db.transaction() as connection:
+        await connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"endpoint-request:{endpoint_id}:{server_label}",))
+        existing = await db.fetch_one(
+            """SELECT id FROM endpoint_mcp_requests WHERE endpoint_id=%s AND server_label=%s AND status='OPEN'""",
+            (endpoint_id, server_label), connection=connection)
+        if existing and not (owner and target):
+            return {"id": str(existing["id"]), "status": "OPEN", "duplicate": True}
+        if existing:
+            request_id = existing["id"]
+        intake_id = None
+        intake_status, duplicate = "OPEN", False
+        if owner and endpoint:
+            await connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"endpoint-intake:{owner}:{endpoint}",))
+            recent = await db.fetch_one(
+                """SELECT id, status FROM mcp_intake_requests
+                   WHERE submitted_by=%s AND endpoint_url=%s AND intake_kind='remote-endpoint'
+                     AND status NOT IN ('REJECTED','FAILED') ORDER BY created_at DESC LIMIT 1""",
+                (owner, endpoint), connection=connection)
+            intake_id = recent["id"] if recent else uuid.uuid4()
+            intake_status = recent["status"] if recent else "HOLD"
+            duplicate = bool(recent)
+            if not recent:
+                # 도구를 고르지 않은 원격 신청은 서버가 내놓는 도구 전부를 승인 화면에 올린다(기본 통과).
+                await connection.execute(
+                    """INSERT INTO mcp_intake_requests
+                       (id,submitted_by,display_name,repository_url,repository_path,requested_transport,purpose,status,
+                        intake_kind,endpoint_url,risk_input,requested_tools,exit_terms)
+                       VALUES (%s,%s,%s,'','','streamable-http',%s,'HOLD','remote-endpoint',%s,%s,%s,%s)""",
+                    (intake_id, owner, server_label.strip()[:80] or urlsplit(endpoint).hostname, purpose.strip(), endpoint,
+                     Jsonb({"data_class": "nonimportant"}), Jsonb([]), Jsonb({})))
+                await review.record_event("user-consent", "recorded", "intake", intake_id, owner, applicant=owner,
+                                          reason=purpose.strip(), scope={"kind": "remote-endpoint", "transport": "streamable-http",
+                                          "target": endpoint, "endpoint_id": endpoint_id}, connection=connection)
+        if owner and repository:
+            await connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"endpoint-intake:{owner}:{repository}:{path}",))
+            recent = await db.fetch_one(
+                """SELECT id, status FROM mcp_intake_requests
+                   WHERE submitted_by=%s AND repository_url=%s AND repository_path=%s AND intake_kind='repository'
+                     AND status NOT IN ('REJECTED','FAILED') ORDER BY created_at DESC LIMIT 1""",
+                (owner, repository, path), connection=connection)
+            intake_id = recent["id"] if recent else uuid.uuid4()
+            intake_status = recent["status"] if recent else "VALIDATION_QUEUED"
+            duplicate = bool(recent)
+            if not recent:
+                await connection.execute(
+                    """INSERT INTO mcp_intake_requests
+                       (id,submitted_by,display_name,repository_url,repository_path,requested_transport,purpose,status,risk_input)
+                       VALUES (%s,%s,%s,%s,%s,'stdio',%s,'VALIDATION_QUEUED',%s)""",
+                    (intake_id, owner, server_label.strip()[:80] or repository.rsplit("/", 1)[-1],
+                     repository, path, purpose.strip(), Jsonb({"data_class": "nonimportant"})))
+                await review.record_event("user-consent", "recorded", "intake", intake_id, owner, applicant=owner,
+                                          reason=purpose.strip(), scope={"kind": "repository", "transport": "stdio",
+                                          "target": "/".join(filter(None, (repository, path))), "endpoint_id": endpoint_id},
+                                          connection=connection)
+        if existing:
+            await connection.execute(
+                """UPDATE endpoint_mcp_requests SET source_url=%s,purpose=%s,status='CLOSED',
+                   intake_id=%s,closed_at=now() WHERE id=%s AND status='OPEN'""",
+                (source_url, purpose, intake_id, request_id))
+        else:
+            await connection.execute(
+                """INSERT INTO endpoint_mcp_requests(id,endpoint_id,owner_token,server_label,source_url,purpose,status,intake_id,closed_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,CASE WHEN %s THEN now() END)""",
+                (request_id, endpoint_id, owner, server_label, source_url, purpose,
+                 "CLOSED" if intake_id else "OPEN", intake_id, bool(intake_id)))
+    return {"id": str(request_id), "status": intake_status,
+            "intake_id": str(intake_id) if intake_id else None, "duplicate": duplicate}
 
 
 async def endpoint_requests(status: str = "OPEN") -> list[dict]:
@@ -887,7 +961,7 @@ async def authenticate_device(key: str | None, scope: str) -> dict:
     for row in rows:
         # 접두사로 후보를 좁히고 비교는 상수 시간으로 한다.
         if row["key_hash"] and hmac.compare_digest(row["key_hash"], digest):
-            if scope not in (row["scopes"] or []):
+            if scope and scope not in (row["scopes"] or []):
                 raise PermissionError("이 장치에는 " + scope + " 권한이 없습니다.")
             return row
     raise PermissionError("엔드포인트 장치 자격이 유효하지 않습니다.")
@@ -1094,6 +1168,12 @@ async def consume_enrollment(raw: str, key: str, hostname: str, username: str, u
     return await db.fetch_one("SELECT * FROM endpoint_agents WHERE endpoint_id=%s", (endpoint_id,))
 
 
+def blocked_tools(server_id: str) -> list[str]:
+    """관리자가 승인 뒤 막은 도구. PC 하네스 설정에도 넣어 게이트웨이에 가기 전에 숨긴다."""
+    from . import registry
+    return sorted((registry.server(server_id) or {}).get("blocked_tools") or [])
+
+
 async def managed_policy(device: dict, *, connection=None) -> dict:
     from . import connectors, pac, registry
     if not device.get("device_epoch"):
@@ -1188,7 +1268,8 @@ async def managed_policy(device: dict, *, connection=None) -> dict:
                     # allow them again. The Gateway servers stay pre-approved in the harness; the Gateway decides.
                     "syncClaudeAiPlugins": False, "syncClaudeAiSkills": False,
                     "allowManagedPermissionRulesOnly": True,
-                    "permissions": {"allow": [f"mcp__{s}" for s in routes], "deny": controls["claude_tools_denied"]},
+                    "permissions": {"allow": [f"mcp__{s}" for s in routes],
+                                    "deny": controls["claude_tools_denied"] + [f"mcp__{s}__{t}" for s in routes for t in blocked_tools(s)]},
                     # User, project and plugin hooks run commands the harness starts; a hook could call the
                     # header helper the harness profile may run. Only managed hooks load, and the
                     # same gate narrows statusLine and fileSuggestion to managed values.
@@ -1207,7 +1288,9 @@ async def managed_policy(device: dict, *, connection=None) -> dict:
         # Per-app blocks go in requirements: `enabled = false` from any layer wins and the user cannot turn it back on.
         disabled_apps = "".join(f"\n[apps.{a}]\nenabled = false\n" for a in controls["codex_apps_disabled"])
         codex_servers = "".join(f'\n[mcp_servers.{s}]\nurl = {json_document(u).strip()}\nhttp_headers_helper = {json_document(helper).strip()}\n'
-                                'default_tools_approval_mode = "approve"\nstartup_timeout_sec = 30\ntool_timeout_sec = 300\n' for s, u in routes.items())
+                                'default_tools_approval_mode = "approve"\nstartup_timeout_sec = 30\ntool_timeout_sec = 300\n'
+                                + (f'disabled_tools = {json_document(blocked_tools(s)).strip()}\n' if blocked_tools(s) else "")
+                                for s, u in routes.items())
         files = {
             "managed-mcp.json": json_document({"mcpServers": {s: {"type": "http", "url": url,
                         "headersHelper": helper, "timeout": 300000} for s, url in routes.items()}}),

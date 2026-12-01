@@ -32,7 +32,7 @@ from .core import (
     supply_chain_coverage,
     monitor_summary,
     refresh_all_catalogs,
-    catalog_watch,
+    catalog_watch, managed_source_watch,
     reject_request,
     set_enforcement_mode,
     verify_audit_chain,
@@ -41,7 +41,7 @@ from .mcp_facade import build_mcp, transport_security
 from .agent_contract import CONSOLE_SCOPE, ResidencyFields, ToolReview, authenticate, authenticated_user
 from .release import build_info, policy_info
 from . import organization_policy
-from . import activity, audit, incidents, registry, residency, retention, review, risk_tier, siem, supplier_assurance, tool_sunset
+from . import activity, alert_delivery, audit, incidents, registry, residency, retention, review, risk_tier, siem, supplier_assurance, tool_sunset, vuln_scan
 
 AGENT_SERVICE_URL = os.getenv("AGENT_SERVICE_URL", "http://agent-service:8000")
 # "오늘" is the operator's day. The DB session runs in UTC, so date_trunc('day', now())
@@ -297,9 +297,12 @@ class AddonResult(StrictModel):
 async def lifespan(_: FastAPI):
     await bootstrap()
     watcher = asyncio.create_task(catalog_watch())
+    managed_sources = asyncio.create_task(managed_source_watch())
     pool_watcher = asyncio.create_task(upstream.maintain_pool())
     operations = asyncio.create_task(ops_response.watch(OPA_URL))
     tombstones = asyncio.create_task(disposal.watch())
+    delivery = asyncio.create_task(alert_delivery.watch())
+    vulnerabilities = asyncio.create_task(vuln_scan.watch())
     from . import litellm_sync
     synchronization = asyncio.create_task(litellm_sync.watch())
     try:
@@ -307,11 +310,15 @@ async def lifespan(_: FastAPI):
             yield
     finally:
         watcher.cancel()
+        managed_sources.cancel()
         pool_watcher.cancel()
         operations.cancel()
         tombstones.cancel()
+        delivery.cancel()
+        vulnerabilities.cancel()
         synchronization.cancel()
-        await asyncio.gather(watcher, pool_watcher, operations, tombstones, synchronization, return_exceptions=True)
+        await asyncio.gather(watcher, managed_sources, pool_watcher, operations, tombstones, delivery, vulnerabilities,
+                             synchronization, return_exceptions=True)
         await upstream.close_pool()
         await db.close()
 
@@ -345,13 +352,14 @@ async def ops_status(_: dict = Depends(admin_caller)) -> dict:
 
 
 class OpsSuspend(StrictModel):
-    reason: str = Field(min_length=4, max_length=500)
+    reason: str = Field(default="", max_length=500)
 
 
 @app.post("/api/ops/servers/{server_id}/suspend")
 async def ops_suspend(server_id: str, request: OpsSuspend, user: dict = Depends(admin_caller)) -> dict:
     try:
-        stopped = await ops_response.suspend(server_id, "operator", request.reason, {"requested_by": user["principal"]})
+        stopped = await ops_response.suspend(server_id, "operator", request.reason.strip() or "관리자 긴급 중지",
+                                             {"requested_by": user["principal"]})
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     if not stopped:
@@ -524,7 +532,8 @@ async def registry_view(user: dict = Depends(admin_caller)) -> dict:
             # which servers came from a Console registration, and until when they may be used.
             "registrations": {sid: {key: spec.get(key) for key in ("valid_until", "intake_id", "registered_by", "registered_at",
                                                                     "data_class", "tools", "tool_reviews", "provenance",
-                                                                    "allowed_principals", "supplier_assurance", "supplier_assurance_unconfirmed", "residency", "residency_review", "risk_assessment")}
+                                                                    "allowed_principals", "supplier_assurance", "supplier_assurance_unconfirmed", "residency", "residency_review", "risk_assessment",
+                                                                    "blocked_tools")}
                                   | {"address_tools": sorted(name for name, constraint in (spec.get("parameter_constraints") or {}).items()
                                                              if review.pinned_addresses(constraint))}
                                   | {"risk_review": risk_tier.legacy_review(spec, doc.get("risk_tier_grace_started_at"))}
@@ -738,10 +747,11 @@ async def activity_analysis(decision: str | None = None, server: str | None = No
                             since: datetime | None = None, until: datetime | None = None,
                             q: str | None = None, user: dict = Depends(caller),
                             principal: str | None = Query(None, max_length=150), trace_id: str | None = Query(None, max_length=128),
-                            before: int = Query(0, ge=0)) -> dict:
+                            before: int = Query(0, ge=0), series_only: bool = False) -> dict:
+    """With series_only, return the filtered total, bucket size and time series."""
     own = None if "admin" in user["roles"] else user["principal"]
     return await activity.analysis(own, decision, server, person, event_kind, execution,
-                                   endpoint, policy, since, until, q, principal, trace_id, before)
+                                   endpoint, policy, since, until, q, principal, trace_id, before, series_only=series_only)
 
 
 @app.get("/.well-known/oauth-protected-resource")
@@ -940,6 +950,18 @@ async def registry_approve_contract(server_id: str, request: ContractApproval,
         raise HTTPException(502, f"catalog를 다시 읽지 못했습니다: {exc}") from exc
 
 
+@app.post("/api/registry/{server_id}/approve-baseline")
+async def registry_approve_baseline(server_id: str, request: ContractApproval,
+                                    user: dict = Depends(admin_caller)) -> dict:
+    """승인 기준(서버 판본·보안 설정)이 달라져 멈춘 서버를 검토 뒤 새 값으로 채택한다 (POL-O-09)."""
+    try:
+        return await core.approve_baseline(server_id, user["principal"], request.note)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, f"catalog를 다시 읽지 못했습니다: {exc}") from exc
+
+
 @app.post("/api/registry/{server_id}/check")
 async def registry_check(server_id: str, user: dict = Depends(admin_caller)) -> dict:
     """지금 MCP 세션을 열 수 있는지만 본다. 계약·상태·감사는 건드리지 않는다."""
@@ -1067,9 +1089,37 @@ async def registry_residency_review(server_id: str, request: ResidencyReview,
         raise HTTPException(422, str(exc)) from exc
 
 
+class ToolConfirm(StrictModel):
+    confirm: bool
+
+
+@app.post("/api/registry/servers/{server_id}/tools/{tool}/confirm")
+async def registry_tool_confirm(server_id: str, tool: str, request: ToolConfirm, user: dict = Depends(admin_caller)) -> dict:
+    try:
+        return await core.set_tool_confirm(server_id, tool, request.confirm, user["principal"])
+    except LookupError as exc:
+        raise HTTPException(404, "도입 승인으로 Console에서 등록한 서버가 아닙니다.") from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 class ServerAudience(StrictModel):
     audience: Literal["all", "requester", "selected"]
     users: list[str] = Field(default_factory=list, max_length=100)
+
+
+class ToolBlock(StrictModel):
+    blocked: bool
+
+
+@app.post("/api/registry/servers/{server_id}/tools/{tool}/block")
+async def registry_tool_block(server_id: str, tool: str, request: ToolBlock, user: dict = Depends(admin_caller)) -> dict:
+    try:
+        return await core.set_tool_blocked(server_id, tool, request.blocked, user["principal"])
+    except LookupError as exc:
+        raise HTTPException(404, "도입 승인으로 Console에서 등록한 서버가 아닙니다.") from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @app.post("/api/registry/servers/{server_id}/audience")
@@ -1196,6 +1246,64 @@ async def audit_export(limit: int = Query(500, ge=1, le=5000), filters: dict = D
     return await audit.export(limit=limit, **filters)
 
 
+class AlertRecipient(StrictModel):
+    name: str = Field(min_length=1, max_length=60)
+    url: str | None = Field(default=None, max_length=500)
+
+
+class AlertRecipients(StrictModel):
+    primary: AlertRecipient | None  # None removes every recipient (a secondary contact needs a primary one)
+    secondary: AlertRecipient | None = None
+
+
+@app.get("/api/ops/alert-recipients")
+async def alert_recipients(_: dict = Depends(admin_caller)) -> dict:
+    return await alert_delivery.recipients()
+
+
+@app.put("/api/ops/alert-recipients")
+async def alert_recipients_update(request: AlertRecipients, user: dict = Depends(admin_caller)) -> dict:
+    try:
+        if request.primary is None:
+            return await alert_delivery.clear_recipients(user["principal"])
+        return await alert_delivery.set_recipients(request.primary.model_dump(),
+                                                   request.secondary.model_dump() if request.secondary else None, user["principal"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+class AlertTest(StrictModel):
+    tier: Literal["primary", "secondary"]
+
+
+@app.post("/api/ops/alert-recipients/test")
+async def alert_recipients_test(request: AlertTest, user: dict = Depends(admin_caller)) -> dict:
+    try:
+        return await alert_delivery.send_test(request.tier, user["principal"])
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+class AlertAck(StrictModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+
+
+@app.post("/api/audit/alerts/ack")
+async def audit_alerts_ack(request: AlertAck, user: dict = Depends(admin_caller)) -> dict:
+    return {"acknowledged": await alert_delivery.acknowledge(request.ids, user["principal"])}
+
+
+@app.get("/api/ops/vuln-scan")
+async def ops_vuln_scan(_: dict = Depends(admin_caller)) -> dict:
+    return await vuln_scan.latest()
+
+
+@app.post("/api/ops/vuln-scan/run", status_code=202)
+async def ops_vuln_scan_run(_: dict = Depends(admin_caller)) -> dict:
+    asyncio.create_task(vuln_scan.run_scan())
+    return {"started": True}
+
+
 @app.get("/api/audit/siem")
 async def audit_siem(user: dict = Depends(admin_caller)) -> dict:
     return await siem.status()
@@ -1283,7 +1391,7 @@ class TerminationOpen(StrictModel):
     # A usage relationship id (UR-...) or, for compatibility, a server id.
     server_id: str | None = Field(default=None, min_length=1, max_length=120)
     relationship_id: str | None = Field(default=None, min_length=1, max_length=120)
-    reason: str = Field(min_length=10, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
     engagement_label: str | None = Field(default=None, max_length=300)
 
 
@@ -1308,7 +1416,7 @@ class EvidenceCreate(StrictModel):
     kind: Literal["revocation-response", "introspection", "provider-attestation",
                   "gateway-denial", "liveness-probe", "endpoint-inventory", "credential-check",
                   "resource-rejection", "session-termination", "operator-statement"]
-    subject: str = Field(min_length=1, max_length=300)
+    subject: str = Field(default="", max_length=300)
     source: str = Field(min_length=1, max_length=300)
     detail: dict = Field(default_factory=dict)
     target_id: str | None = None
@@ -1316,8 +1424,13 @@ class EvidenceCreate(StrictModel):
 
 
 class CaseClose(StrictModel):
-    note: str = Field(min_length=1, max_length=1000)
+    note: str = Field(default="", max_length=1000)
     risk_acceptance: str | None = Field(default=None, max_length=1000)
+    expected_grade: Literal["T1", "T2", "T3"] | None = None
+
+
+class CaseAssessment(StrictModel):
+    collect: bool = False
 
 
 class CaseReopen(StrictModel):
@@ -1385,7 +1498,8 @@ async def termination_open(request: TerminationOpen, user: dict = Depends(admin_
         target = request.relationship_id or request.server_id
         if not target:
             raise HTTPException(422, "relationship_id 또는 server_id가 필요합니다.")
-        return await decommission.open_case(target, request.reason, user["principal"], request.engagement_label)
+        return await decommission.open_case(target, request.reason.strip() or "관리자가 MCP 이용 관계 종료를 요청했습니다.",
+                                            user["principal"], request.engagement_label)
     except ValueError as exc:
         raise HTTPException(409, str(exc))
 
@@ -1428,9 +1542,18 @@ async def termination_add_evidence(case_id: str, request: EvidenceCreate,
             observed = datetime.fromisoformat(request.observed_at.replace("Z", "+00:00"))
         except ValueError:
             raise HTTPException(422, "observed_at은 ISO 8601 시각이어야 합니다.")
+    subject = request.subject.strip()
+    if request.target_id:
+        target = await db.fetch_one("SELECT label FROM revocation_targets WHERE id::text=%s AND case_id::text=%s",
+                                    (request.target_id, case_id))
+        if not target:
+            raise HTTPException(422, "이 종료 처리에 속한 회수 대상을 선택하세요.")
+        subject = subject or target["label"]
+    if not request.source.strip():
+        raise HTTPException(422, "증거 출처를 입력하세요.")
     try:
         return await decommission.add_evidence(
-            case_id, request.kind, request.subject, request.source,
+            case_id, request.kind, subject, request.source.strip(),
             request.detail, user["principal"], observed, request.target_id)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
@@ -1446,8 +1569,11 @@ async def termination_probe(case_id: str, user: dict = Depends(admin_caller)) ->
 
 
 @app.post("/api/termination/cases/{case_id}/assess")
-async def termination_assess(case_id: str, user: dict = Depends(admin_caller)) -> dict:
+async def termination_assess(case_id: str, request: CaseAssessment | None = None,
+                             user: dict = Depends(admin_caller)) -> dict:
     try:
+        if request and request.collect:
+            await decommission.collect(case_id, ["gateway", "endpoint", "credentials"], user["principal"])
         return await decommission.assess(case_id, user["principal"])
     except ValueError as exc:
         raise HTTPException(409, str(exc))
@@ -1458,7 +1584,7 @@ async def termination_close(case_id: str, request: CaseClose,
                             user: dict = Depends(admin_caller)) -> dict:
     try:
         return await decommission.close_case(
-            case_id, user["principal"], request.note, request.risk_acceptance)
+            case_id, user["principal"], request.note, request.risk_acceptance, request.expected_grade)
     except ValueError as exc:
         raise HTTPException(409, str(exc))
 
@@ -1739,6 +1865,12 @@ async def endpoint_device_revoke(endpoint_id: str, user: dict = Depends(admin_ca
         raise HTTPException(404, str(exc)) from exc
 
 
+@app.post("/api/endpoint/self/revoke")
+async def endpoint_self_revoke(device: dict = Depends(endpoint_device(""))) -> dict:
+    """PC에서 키트를 제거할 때 그 장치가 자기 자격을 함께 철회한다. 자기 권한만 줄이므로 관리자 승인을 거치지 않는다."""
+    return await endpoint_plane.revoke_device(device["endpoint_id"], "device:" + device["endpoint_id"])
+
+
 @app.get("/api/endpoint/devices")
 async def endpoint_device_list(user: dict = Depends(admin_caller)) -> dict:
     return {"devices": await endpoint_plane.devices()}
@@ -1826,8 +1958,9 @@ async def endpoint_heartbeat(request: ManagedHeartbeat,
 
 
 class LocalJobDiagnostics(BaseModel):
-    kind: Literal['permission','exited','timeout','failed','contract']
-    exit_code: int | None = Field(default=None, ge=0, le=255)
+    kind: Literal['permission','exited','timeout','failed','contract','isolation']
+    # POSIX exit codes are 0..255; a Windows process the system stopped reports a 32-bit NTSTATUS (QA-SA-018).
+    exit_code: int | None = Field(default=None, ge=-(2**31), le=2**32 - 1)
     stderr_tail: str = Field(default='', max_length=500)
     # The MCP's own JSON-RPC error message; older runners leave it out and older gateways ignore it.
     mcp_error: str = Field(default='', max_length=500)
