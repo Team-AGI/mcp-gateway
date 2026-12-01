@@ -134,7 +134,11 @@ async def check(name: str, coro) -> None:
     except Skip as exc:
         RESULTS.append({"name": name, "status": "SKIP", "details": str(exc)})
     except Exception as exc:  # one failed guarantee must not hide the others
-        RESULTS.append({"name": name, "status": "FAIL", "details": f"{type(exc).__name__}: {exc}"[:600]})
+        leaf = exc
+        while isinstance(leaf, BaseExceptionGroup) and leaf.exceptions:
+            leaf = leaf.exceptions[0]
+        inner = "" if leaf is exc else f" <- {type(leaf).__name__}: {leaf}"
+        RESULTS.append({"name": name, "status": "FAIL", "details": f"{type(exc).__name__}: {exc}{inner}"[:900]})
 
 
 # ── checks ───────────────────────────────────────────────────────────────────
