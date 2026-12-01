@@ -40,7 +40,7 @@ test("the approval request carries the reason", () => {
 });
 
 // D-189 추가 판단 2·3: 근거 없는 신청은 보류로 보이고, 받지 못한 공급자 항목은 「확인 안 됨」으로 보인다.
-const risky = source.slice(source.indexOf("function riskCell("), source.indexOf("const supportStatus"));
+const risky = source.slice(source.indexOf("const unrated ="), source.indexOf("const supportStatus"));
 const shown = source.slice(source.indexOf("const supportStatus"), source.indexOf("const ASSURANCE_LABELS"))
   + source.slice(source.indexOf("const UNCONFIRMED"), source.indexOf("function intakeScopeFields("));
 const list = vm.createContext({ URL, viewer: { admin: true } });
@@ -55,7 +55,7 @@ vm.runInContext(`${safeHTML}
 
 test("a request without a stated input or proposal shows a hold, never a tier or a count", () => {
   const hold = { status: "HOLD", risk: { status: "hold", tier: null, score: null, missing: [], required: null, approvals: 0 } };
-  assert.equal(list.cell(hold), "<span>보류</span><span class=\"sub\">승인 —</span>");
+  assert.equal(list.cell(hold), "<span>미산정</span><span class=\"sub\">승인 검토 때 산정</span>");
   assert.ok(!list.cell({ ...hold, status: "APPROVED" }).includes("승인"));
   assert.ok(!list.cell(hold).includes("입력 필요"));
   assert.ok(list.view(hold.risk).includes("입력 대기"));

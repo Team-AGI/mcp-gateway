@@ -65,11 +65,19 @@ MANAGED = {"requirements": {"allowedWebSearchModes": ["disabled"], "featureRequi
 
 
 def linux_agent():
-    names = {"origin", "parse_claude_servers", "parse_claude_plugins", "effective_web_search", "parse_codex",
-             "collect_inventory", "read_versions", "report_inventory", "CLAUDE_LINE", "PLUGIN_HEAD", "CODEX_FEATURES", "APP_ID", "HARNESS_VERSIONS"}
-    namespace = {"re": re, "json": __import__("json"), "urlsplit": __import__("urllib.parse").parse.urlsplit,
-                 "subprocess": subprocess, "print": lambda *a, **k: None}
-    return extract(KIT / "managed-linux.py", names, namespace)
+    """127784e: the readers live in kit_access.py (shared with the Windows tray); managed-linux.py runs them as the account."""
+    spec = importlib.util.spec_from_file_location("kit_access_under_test", KIT / "kit_access.py")
+    access = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(access)
+    names = {"collect_inventory", "read_versions", "report_inventory", "HARNESS_VERSIONS"}
+    namespace = {"re": re, "json": __import__("json"), "subprocess": subprocess, "print": lambda *a, **k: None, "Path": Path,
+                 "load_module": lambda name, path: access, "run_as_managed": lambda *a, **k: None,
+                 "__file__": str(KIT / "managed-linux.py")}
+    agent = extract(KIT / "managed-linux.py", names, namespace)
+    for name in ("origin", "parse_claude_servers", "parse_claude_plugins", "effective_web_search", "parse_codex"):
+        setattr(agent, name, getattr(access, name))
+    agent.access = access
+    return agent
 
 
 def kit_module():
@@ -139,10 +147,10 @@ class ManagedCollector(unittest.TestCase):
             if tool == "codex" and arguments[0] == "mcp":
                 raise ValueError("codex mcp 실패")
             return outputs[(tool, arguments[0])]
-        agent.collect_inventory.__globals__.update(
-            run_text=run_text, codex_rpc=lambda config, calls: {"app/installed": {"apps": APPS}, "config/read": {"config": {}},
-                                                               "configRequirements/read": MANAGED},
-            subprocess=subprocess)
+        def codex_rpc(config, calls):
+            return {"app/installed": {"apps": APPS}, "config/read": {"config": {}}, "configRequirements/read": MANAGED}
+        agent.collect_inventory.__globals__["run_text"] = run_text  # read_versions, as the account
+        agent.access.run_text, agent.access.codex_rpc = run_text, codex_rpc  # the shared readers
         found = agent.collect_inventory(config)
         self.assertEqual(sorted(found), ["claude"])  # codex failed: not reported, so nothing of codex is marked absent
         self.assertEqual(len(found["claude"]), 3 + 3)
@@ -151,7 +159,7 @@ class ManagedCollector(unittest.TestCase):
 
         def nothing(config, tool, arguments, timeout=120):
             raise ValueError("실패")
-        agent.collect_inventory.__globals__["run_text"] = nothing
+        agent.collect_inventory.__globals__["run_text"] = agent.access.run_text = nothing
         with self.assertRaises(ValueError):
             agent.report_inventory(config)
 
@@ -203,8 +211,11 @@ class DeviceReports(unittest.TestCase):
         result = asyncio.run(ingest("emp-1", "device:ep-1", ["claude"], [item, other]))
         self.assertEqual(result["accepted"], 2)
         self.assertEqual(recorded[0][1], ("emp-1", "device:ep-1", ["claude"]))
-        inserts = [r for r in recorded if r[0].startswith("INSERT")]
+        inserts = [r for r in recorded if r[0].startswith("INSERT INTO harness_items")]
         self.assertEqual(len(inserts), 1, "an item of a harness the report does not cover is not stored")
+        # The PC's report of each covered harness is kept with its item count (console 「n대 보고」).
+        reports = [r for r in recorded if r[0].startswith("INSERT INTO harness_reports")]
+        self.assertEqual([r[1] for r in reports], [("emp-1", "device:ep-1", "claude", 1)])
         self.assertEqual(inserts[0][1][:3], ("emp-1", "device:ep-1", "claude"))
 
 

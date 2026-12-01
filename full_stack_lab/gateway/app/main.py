@@ -1029,7 +1029,7 @@ async def registry_intake_discover(request: RegistryDiscover, user: dict = Depen
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(502, "도구 목록을 불러오지 못했습니다. 주소와 제공자 연결을 확인하세요.") from exc
+        raise HTTPException(502, await upstream.discovery_failure(endpoint, exc)) from exc
 
 
 @app.post("/api/registry/servers", status_code=201)
@@ -1874,6 +1874,12 @@ async def endpoint_self_revoke(device: dict = Depends(endpoint_device(""))) -> d
 @app.get("/api/endpoint/devices")
 async def endpoint_device_list(user: dict = Depends(admin_caller)) -> dict:
     return {"devices": await endpoint_plane.devices()}
+
+
+@app.get("/api/endpoint/rollout/{server_id}")
+async def endpoint_server_rollout(server_id: str, user: dict = Depends(admin_caller)) -> dict:
+    """승인한 서버가 직원 PC의 관리형 설정에 들어갔는지(장치마다 마지막 점검 보고 기준)."""
+    return await endpoint_plane.server_rollout(server_id)
 
 
 @app.get("/api/endpoint/managed-policy")

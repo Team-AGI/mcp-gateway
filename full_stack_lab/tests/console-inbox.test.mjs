@@ -205,7 +205,7 @@ test("내 MCP는 사용 가능한 MCP·내 동의·확인 요청·전체 신청�
   assert.match(available, /동의 필요[^]*#\/my\?t=consent&server=files[^]*동의 검토/); assert.match(available, /chip allow">동의함/);
   const consent = page.tabs[1];
   assert.equal(consent.n, 1); assert.equal(consent.hot, true); assert.match(String(consent.body), /동의 본문[^]*이력 본문/);
-  assert.match(String(page.tabs[3].body), /내 신청[^]*검토 대기[^]*보완/);
+  assert.match(String(page.tabs[3].body), /내 신청[^]*관리자 심사 대기[^]*보완/);
   assert.match(String(page.kpis), /활성화 대기[^]*data-act="pc-kit">연결 설정/); assert.match(String(page.kpis), /동의 필요[^]*value">1</); assert.match(String(page.kpis), /진행 중 신청[^]*value">1</);
   assert.ok(!calls.includes("/api/mcp-catalog/search"));
   await myRoute(c, "new", new URLSearchParams("name=Notes"));

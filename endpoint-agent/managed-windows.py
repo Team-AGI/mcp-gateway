@@ -39,6 +39,13 @@ FILES = {"managed-mcp.json": PROGRAM_FILES / "ClaudeCode" / "managed-mcp.json",
          # Codex on Windows reads only this enforced file; managed_config.toml is not supported there.
          "requirements.toml": PROGRAM_DATA / "OpenAI" / "Codex" / "requirements.toml"}
 CODEX_BLOCK = "codex-config.toml"
+# The Claude desktop app (installer and Microsoft Store builds) reads machine policy from this key. Claude Code and Codex
+# reach MCP only through the Gateway by their managed files; for the desktop app the kit turns off the paths around it:
+# servers the user adds to claude_desktop_config.json and desktop extensions. A desktop app signed in to claude.ai ignores
+# admin-pushed servers (managedMcpServers is honoured outside first-party sign-in only), so Gateway servers are not offered
+# there. Its Code tab is Claude Code and follows the managed files.
+DESKTOP_POLICY_KEY = r"SOFTWARE\Policies\Claude"
+DESKTOP_POLICY = {"isLocalDevMcpEnabled": 0, "isDesktopExtensionEnabled": 0}
 BEGIN = "# >>> mcp-gateway managed >>>"
 END = "# <<< mcp-gateway managed <<<"
 SYSTEM, ADMINISTRATORS, USERS = "S-1-5-18", "S-1-5-32-544", "S-1-5-32-545"
@@ -287,6 +294,43 @@ def apply_policy(config, policy):
     folder = STATE / config.get("username", "").lower()
     if config.get("username") and folder.is_dir():
         write_file(folder / CODEX_BLOCK, files[CODEX_BLOCK])
+    apply_desktop_policy()
+
+
+def apply_desktop_policy():
+    """True when a value had to be (re)set. Only these values are written; the organisation's other policy values stay."""
+    import winreg
+    changed = False
+    with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, DESKTOP_POLICY_KEY, 0,
+                            winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as key:
+        for name, value in DESKTOP_POLICY.items():
+            try:
+                current = winreg.QueryValueEx(key, name)
+            except FileNotFoundError:
+                current = None
+            if current != (value, winreg.REG_DWORD):
+                winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, value)
+                changed = True
+    return changed
+
+
+def release_desktop_policy():
+    """Removal: our values go, and the key only when nothing else was left in it.
+    ponytail: an organisation that set the same values itself loses them here; keep a copy if that ever matters."""
+    import winreg
+    access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY
+    try:
+        with winreg.OpenKeyEx(winreg.HKEY_LOCAL_MACHINE, DESKTOP_POLICY_KEY, 0, access) as key:
+            for name in DESKTOP_POLICY:
+                try:
+                    winreg.DeleteValue(key, name)
+                except FileNotFoundError:
+                    pass
+            subkeys, values, _ = winreg.QueryInfoKey(key)
+        if not subkeys and not values:
+            winreg.DeleteKeyEx(winreg.HKEY_LOCAL_MACHINE, DESKTOP_POLICY_KEY, winreg.KEY_WOW64_64KEY, 0)
+    except FileNotFoundError:
+        pass
 
 
 def restore_codex_block(config, policy):
@@ -496,6 +540,32 @@ def checks(config, policy, *, findings=None):
         "ordinary_account": account(config["username"]) == {"sid": config["sid"], "profile": config["profile"], "admin": False},
         "user_command_helpers": commands_ok,
     }
+
+
+INVENTORY_BYTES = 256 << 10
+
+
+def report_inventory(config, sent):
+    """The tray's last reading of this account's harnesses (`inventory`), reported once under the device credential.
+    The folder is the employee's: this SYSTEM service only reads there and refuses a linked file or folder."""
+    path = Path(config["profile"]) / "AppData" / "Local" / "MCPGatewaySetup" / ("tray-" + config["sid"]) / "inventory.json"
+    try:
+        with open(path, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if info.st_mtime_ns == sent.get("done") or (info.st_mtime_ns == sent.get("tried") and time.monotonic() < sent["retry"]):
+                return None
+            sent.update(tried=info.st_mtime_ns, retry=time.monotonic() + 900)  # a refused report is tried again later
+            if (info.st_nlink != 1 or info.st_size > INVENTORY_BYTES
+                    or any(p.lstat().st_file_attributes & 0x400 for p in [path, *list(path.parents)[:4]])):
+                raise ValueError("하네스 목록 파일 확인 실패")
+            found = json.loads(handle.read(INVENTORY_BYTES))
+    except FileNotFoundError:
+        return None  # not signed in since the install, or the first reading is still running
+    if not isinstance(found, dict) or set(found) != {"harnesses", "items"} or not found["harnesses"]:
+        raise ValueError("하네스 목록 형식 오류")
+    answer = request(config, "/api/endpoint/harness-inventory", found)
+    sent["done"] = info.st_mtime_ns
+    return {"accepted": answer.get("accepted"), "harnesses": found["harnesses"]}
 
 
 def host_report(config):
@@ -975,6 +1045,16 @@ def ca_environment(config):
     return {"NODE_EXTRA_CA_CERTS": str(ca), "CODEX_CA_CERTIFICATE": str(ca)}
 
 
+def desktop_configs(profile):
+    """Servers added in the Claude desktop app, which this kit does not manage, so they show as unregistered MCP.
+    The files, not their folders (mostly Electron cache): the installer build, then the Microsoft Store build, whose
+    package family name is fixed by the publisher. A file created later is read on the next observation round."""
+    # The Store build keeps its data in Claude-Data (measured on 6.28899); LocalCache is where older Store builds kept it.
+    return [str(Path(profile) / "AppData/Roaming/Claude/claude_desktop_config.json"),
+            str(Path(profile) / "AppData/Local/Claude-Data/claude_pzs8sxrjxfjjc/claude_desktop_config.json"),
+            str(Path(profile) / "AppData/Local/Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude/claude_desktop_config.json")]
+
+
 def serve(args):
     config = json.loads(args.config.read_text(encoding="utf-8"))
     verify_transport(config)
@@ -987,6 +1067,7 @@ def serve(args):
         "ENDPOINT_GATEWAY_URL": config["gateway_url"], "ENDPOINT_DEVICE_KEY": config["device_key"], "ENDPOINT_ID": config["endpoint_id"],
         "ENDPOINT_CA_CERTIFICATE": config.get("ca_certificate", ""), "ENDPOINT_CA_SHA256": config.get("ca_sha256", ""),
         "ENDPOINT_CONFIG_PATHS": os.pathsep.join([str(Path(config["profile"]) / ".claude.json"), str(Path(config["profile"]) / ".codex"),
+                                                  *desktop_configs(config["profile"]),
                                                   str(FILES["managed-mcp.json"].parent), str(FILES["requirements.toml"].parent)]),
         "ENDPOINT_TAILSCALE_NODE_ID": config["tailscale_node_id"], "ENDPOINT_MANAGED_SID": config["sid"],
         "ENDPOINT_PROCESS_SID": config["sid"], "ENDPOINT_PROCESS_SCAN": "1", "ENDPOINT_NETSCAN": "0",
@@ -1071,6 +1152,7 @@ def serve(args):
                 latest.update(inventory=inventory_status, os=os_observer)
             time.sleep(55)
     threading.Thread(target=observe, daemon=True).start()
+    sent = {}
     while True:
         pause = 10  # until the organization activates the device: the first token follows within seconds
         try:
@@ -1087,6 +1169,11 @@ def serve(args):
             previous = policy["policy_hash"]
             if config.get("mode") == "simple" and restore_codex_block(config, policy):
                 record({"codex_block": "restored"})
+            try:
+                if apply_desktop_policy():
+                    record({"claude_desktop_policy": "restored"})
+            except OSError as exc:
+                record({"claude_desktop_policy": "failed", "error": type(exc).__name__})
             findings = []
             hashes, health = checks(config, policy, findings=findings)
             beat = {"policy_hash": policy["policy_hash"], "configuration_hashes": hashes, "checks": health,
@@ -1121,6 +1208,12 @@ def serve(args):
                 with lock:
                     cache.clear()
             last_state = report["state"]
+            try:
+                reported = report_inventory(config, sent)
+                if reported:
+                    record({"harness_inventory": "reported", **reported})
+            except (OSError, ValueError, KeyError) as exc:  # never holds back the heartbeat
+                record({"harness_inventory": "failed", "error": type(exc).__name__, "status": getattr(exc, "code", None)})
             with lock:
                 inventory_status, os_observer = latest["inventory"], latest["os"]
             record({"endpoint_id": config["endpoint_id"], "state": report["state"], "checks": health,
@@ -1133,6 +1226,8 @@ def serve(args):
                     details={"state": report["state"], "servers": sorted(policy["servers"]), "user": config.get("username", ""),
                              "server_names": [policy.get("server_names", {}).get(s) or s for s in sorted(policy["servers"])], "mode": config.get("mode", "isolated"),
                              "harnesses": beat.get("host", {}).get("harnesses", {}), "gateway": config["gateway_url"],
+                             # A changed policy has the tray read the harnesses again (Linux: INVENTORY_NOW).
+                             "policy_hash": policy["policy_hash"],
                              "protected_configs": health.get("protected_configs")})
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             with lock:
@@ -1215,6 +1310,7 @@ def rollback(args):
         (tray / name).unlink(missing_ok=True)
     if tray.is_dir() and not any(tray.iterdir()):
         tray.rmdir()
+    release_desktop_policy()
     print("해당 계정의 방화벽 규칙·관리형 설정·예약 작업을 제거했습니다")
 
 
@@ -1282,6 +1378,28 @@ def probe(args):
     print(json.dumps(out, ensure_ascii=False))
 
 
+def inventory(args):
+    """The tray's reading of the connectors, plugins and apps this account's harnesses carry, as the signed-in employee
+    (never elevated; the SYSTEM service does not run the employee's executables). One JSON line the service reports."""
+    settings = json.loads(Path(args.settings).read_text(encoding="utf-8"))
+    tools = {}
+    for name in ("claude", "codex"):
+        # On PATH as the employee's terminal finds it, else where the desktop installer put it.
+        found = shutil.which(name) or next((str(path) for tool, pattern in NATIVE_HARNESSES if tool == name
+                                            for path in sorted(Path.home().glob(pattern)) if path.is_file()), None)
+        if found:
+            tools[name] = found
+
+    def start(tool, arguments, stdin=None):
+        return subprocess.Popen([tools[tool], *arguments], stdin=stdin or subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, cwd=Path.home(), text=True, encoding="utf-8", errors="replace",
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+    found = kit_access().collect_inventory(start, tools, settings["gateway_url"])
+    if not found:
+        raise ValueError("하네스 목록을 읽지 못했습니다")
+    print(json.dumps({"harnesses": sorted(found), "items": [item for items in found.values() for item in items]}))
+
+
 def self_check():
     assert complement(["192.0.2.10"]) == ["0.0.0.0-192.0.2.9", "192.0.2.11-255.255.255.255",
                                               "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"]
@@ -1331,6 +1449,9 @@ def main():
     check.add_argument("--settings", required=True)
     check.add_argument("--skip-model", action="store_true")
     check.set_defaults(run=probe)
+    reading = commands.add_parser("inventory")
+    reading.add_argument("--settings", required=True)
+    reading.set_defaults(run=inventory)
     remove = commands.add_parser("rollback")
     remove.add_argument("--user", required=True)
     remove.set_defaults(run=uninstall)
